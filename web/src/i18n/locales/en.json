@@ -102,6 +102,7 @@
     "{{name}} failed: {{error}}": "{{name}} failed: {{error}}",
     "{{name}} stops processing requests, including on channels that added it.": "{{name}} stops processing requests, including on channels that added it.",
     "{{name}}: {{reason}}": "{{name}}: {{reason}}",
+    "{{on}} of {{total}} on": "{{on}} of {{total}} on",
     "{{operation}} (ID: {{id}})": "{{operation}} (ID: {{id}})",
     "{{percent}}% OFF": "{{percent}}% OFF",
     "{{percent}}% used": "{{percent}}% used",
@@ -2581,6 +2582,7 @@
     "Export logs": "Export logs",
     "Export snapshot": "Export snapshot",
     "Exported {{count}} logs": "Exported {{count}} logs",
+    "Exported {{count}} users": "Exported {{count}} users",
     "Expose ratio API": "Expose ratio API",
     "Exposes the pricing/models catalog in the top navigation.": "Exposes the pricing/models catalog in the top navigation.",
     "Expression": "Expression",
@@ -2676,6 +2678,7 @@
     "Failed to enable tag channels": "Failed to enable tag channels",
     "Failed to encode Vertex AI key JSON: {{error}}": "Failed to encode Vertex AI key JSON: {{error}}",
     "Failed to export logs": "Failed to export logs",
+    "Failed to export users": "Failed to export users",
     "Failed to fetch channel key": "Failed to fetch channel key",
     "Failed to fetch channel. Please try again later": "Failed to fetch channel. Please try again later",
     "Failed to fetch channels with this tag. Please try again later": "Failed to fetch channels with this tag. Please try again later",
@@ -5026,6 +5029,7 @@
     "Plugin login failed: {{error}}": "Plugin login failed: {{error}}",
     "Plugin metadata": "Plugin metadata",
     "Plugin metadata contains an unknown field \"{{field}}\". If this plugin was downloaded from the official marketplace, it may require a newer version of new-api. Try updating new-api and installing the plugin again.": "Plugin metadata contains an unknown field \"{{field}}\". If this plugin was downloaded from the official marketplace, it may require a newer version of new-api. Try updating new-api and installing the plugin again.",
+    "Plugin routes": "Plugin routes",
     "Plugin sandbox": "Plugin sandbox",
     "Plugin saved, activation required": "Plugin saved, activation required",
     "Plugin setting updated": "Plugin setting updated",
@@ -7816,8 +7820,6 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom",
-    "Plugin routes": "Plugin routes",
-    "{{on}} of {{total}} on": "{{on}} of {{total}} on"
+    "Zoom": "Zoom"
   }
 }

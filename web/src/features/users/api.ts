@@ -21,7 +21,10 @@ import type { AxiosRequestConfig } from 'axios'
 import type { PermissionCatalog } from '@/lib/admin-permissions'
 import { api } from '@/lib/api'
 import type { CustomOAuthBinding } from '@/lib/oauth'
-import { requireServerSuccess } from '@/lib/server-error-message'
+import {
+  createServerError,
+  requireServerSuccess,
+} from '@/lib/server-error-message'
 
 import type {
   User,
@@ -52,10 +55,12 @@ function securityProofConfig(proofToken?: string): AxiosRequestConfig {
  * Get paginated users list
  */
 export async function getUsers(
-  params: GetUsersParams = {}
+  params: GetUsersParams = {},
+  signal?: AbortSignal
 ): Promise<GetUsersResponse> {
   const { p = 1, page_size = 10, sort_by, sort_order } = params
   const res = await api.get('/api/user/', {
+    ...(signal ? { signal } : {}),
     params: {
       p,
       page_size,
@@ -64,6 +69,36 @@ export async function getUsers(
     },
   })
   return res.data
+}
+
+/** Get all users, regardless of the current table's filters or pagination. */
+export async function getAllUsersForExport(
+  signal?: AbortSignal
+): Promise<User[]> {
+  const users: User[] = []
+  for (let page = 1; ; page += 1) {
+    signal?.throwIfAborted()
+    const response = await getUsers(
+      {
+        p: page,
+        page_size: 100,
+        sort_by: 'id',
+        sort_order: 'asc',
+      },
+      signal
+    )
+    requireServerSuccess(response)
+    const data = response.data
+    if (!data || !Array.isArray(data.items) || !Number.isFinite(data.total)) {
+      throw createServerError(response, 'Failed to load users')
+    }
+    users.push(...data.items)
+    if (users.length >= data.total) return users
+    // Never save a partial file when a page is missing.
+    if (data.items.length === 0) {
+      throw createServerError(response, 'Failed to load users')
+    }
+  }
 }
 
 /**
