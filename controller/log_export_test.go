@@ -75,6 +75,14 @@ func useLogExportDatabases(t *testing.T, mainDB *gorm.DB, logDB *gorm.DB, mainTy
 	common.SetDatabaseTypes(mainType, logType)
 	common.RedisEnabled, common.MemoryCacheEnabled = false, false
 	t.Cleanup(func() {
+		if current, err := model.LOG_DB.DB(); err == nil {
+			_ = current.Close()
+		}
+		if model.DB != model.LOG_DB {
+			if current, err := model.DB.DB(); err == nil {
+				_ = current.Close()
+			}
+		}
 		model.DB, model.LOG_DB = previousDB, previousLogDB
 		common.SetDatabaseTypes(previousMain, previousLog)
 		common.RedisEnabled, common.MemoryCacheEnabled = previousRedis, previousMemory
@@ -146,6 +154,39 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, "primary", all[2]["channel_name"])
 			assert.Contains(t, all[2]["other"], "admin_info")
 			assert.Equal(t, true, all[3]["success"])
+
+			// Multiple channel selections must constrain the list, totals,
+			// usage statistics and streamed export to the same union.
+			require.NoError(t, mainDB.Create(&model.Channel{Id: 12, Name: "backup"}).Error)
+			require.NoError(t, model.LOG_DB.Create(&model.Log{UserId: 2, Username: "bob", CreatedAt: now, Type: model.LogTypeConsume, ChannelId: 12, Quota: 40, RequestId: "b-backup"}).Error)
+			require.NoError(t, model.LOG_DB.Create(&model.Log{UserId: 2, Username: "bob", CreatedAt: now, Type: model.LogTypeConsume, ChannelId: 15, Quota: 80, RequestId: "b-excluded"}).Error)
+			for _, selection := range []struct {
+				channels string
+				count    int
+				quota    int
+			}{
+				{"9", 2, 30},
+				{"9,12", 3, 70},
+				{"9,12,9", 3, 70},
+				{"999", 0, 0},
+				{"invalid", 0, 0},
+			} {
+				filteredQuery := query + "&channel=" + selection.channels
+				listed := callLogHandler(t, GetAllLogs, 3, common.RoleAdminUser, filteredQuery)[0]
+				require.Equal(t, true, listed["success"])
+				assert.EqualValues(t, selection.count, listed["data"].(map[string]any)["total"])
+				stats := callLogHandler(t, GetLogsStat, 3, common.RoleAdminUser, filteredQuery)[0]
+				require.Equal(t, true, stats["success"])
+				assert.EqualValues(t, selection.quota, stats["data"].(map[string]any)["quota"])
+				exported := callLogHandler(t, ExportAllLogs, 3, common.RoleAdminUser, filteredQuery)
+				require.Len(t, exported, selection.count+1)
+				assert.Equal(t, true, exported[len(exported)-1]["success"])
+				for _, entry := range exported[:len(exported)-1] {
+					assert.Contains(t, []any{float64(9), float64(12)}, entry["channel"])
+				}
+			}
+			ownFiltered := callLogHandler(t, GetUserLogs, 1, common.RoleCommonUser, query+"&channel=12")[0]
+			assert.EqualValues(t, 2, ownFiltered["data"].(map[string]any)["total"], "personal log searches ignore administrator channel filters")
 		})
 	}
 }

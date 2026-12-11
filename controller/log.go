@@ -2,7 +2,9 @@ package controller
 
 import (
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
@@ -31,9 +33,24 @@ func logFilterFromQuery(c *gin.Context, admin bool) model.LogFilter {
 	}
 	if admin {
 		filter.Username = c.Query("username")
-		filter.Channel, _ = strconv.Atoi(c.Query("channel"))
+		filter.Channels = parseChannelIDs(c.Query("channel"))
 	}
 	return filter
+}
+
+func parseChannelIDs(value string) []int {
+	var channels []int
+	for part := range strings.SplitSeq(value, ",") {
+		channel, err := strconv.Atoi(strings.TrimSpace(part))
+		if err == nil && channel > 0 && !slices.Contains(channels, channel) {
+			channels = append(channels, channel)
+		}
+	}
+	// A malformed non-empty selection must not become an unrestricted query.
+	if len(channels) == 0 && strings.TrimSpace(value) != "" && strings.TrimSpace(value) != "0" {
+		return []int{-1}
+	}
+	return channels
 }
 
 // limitLogTimeRange returns the start of a log or dashboard search kept within
@@ -207,9 +224,9 @@ func GetLogsStat(c *gin.Context) {
 	tokenName := c.Query("token_name")
 	username := c.Query("username")
 	modelName := c.Query("model_name")
-	channel, _ := strconv.Atoi(c.Query("channel"))
+	channels := parseChannelIDs(c.Query("channel"))
 	group := c.Query("group")
-	stat, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group)
+	stat, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channels, group)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -241,9 +258,9 @@ func GetLogsSelfStat(c *gin.Context) {
 	}
 	tokenName := c.Query("token_name")
 	modelName := c.Query("model_name")
-	channel, _ := strconv.Atoi(c.Query("channel"))
+	channels := parseChannelIDs(c.Query("channel"))
 	group := c.Query("group")
-	quotaNum, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group)
+	quotaNum, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channels, group)
 	if err != nil {
 		common.ApiError(c, err)
 		return

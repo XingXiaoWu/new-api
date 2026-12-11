@@ -478,7 +478,7 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 }
 
 // LogFilter is the usage-log search shared by the log list and the log export.
-// Username and Channel are administrator filters.
+// Username and Channels are administrator filters.
 type LogFilter struct {
 	Type              int
 	StartTimestamp    int64
@@ -486,7 +486,7 @@ type LogFilter struct {
 	ModelName         string
 	Username          string
 	TokenName         string
-	Channel           int
+	Channels          []int
 	Group             string
 	RequestId         string
 	UpstreamRequestId string
@@ -518,8 +518,8 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 	if f.EndTimestamp != 0 {
 		tx = tx.Where("logs.created_at <= ?", f.EndTimestamp)
 	}
-	if f.Channel != 0 {
-		tx = tx.Where("logs.channel_id = ?", f.Channel)
+	if len(f.Channels) > 0 {
+		tx = tx.Where("logs.channel_id IN ?", f.Channels)
 	}
 	if f.Group != "" {
 		tx = tx.Where("logs."+logGroupCol+" = ?", f.Group)
@@ -690,7 +690,7 @@ type Stat struct {
 	Tpm   int `json:"tpm"`
 }
 
-func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (stat Stat, err error) {
+func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channels []int, group string) (stat Stat, err error) {
 	tx := LOG_DB.Table("logs").Select("COALESCE(sum(quota), 0) quota")
 
 	// 为rpm和tpm创建单独的查询
@@ -718,9 +718,9 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 	if rpmTpmQuery, err = applyExplicitLogTextFilter(rpmTpmQuery, "model_name", modelName); err != nil {
 		return stat, err
 	}
-	if channel != 0 {
-		tx = tx.Where("channel_id = ?", channel)
-		rpmTpmQuery = rpmTpmQuery.Where("channel_id = ?", channel)
+	if len(channels) > 0 {
+		tx = tx.Where("channel_id IN ?", channels)
+		rpmTpmQuery = rpmTpmQuery.Where("channel_id IN ?", channels)
 	}
 	if group != "" {
 		tx = tx.Where(logGroupCol+" = ?", group)

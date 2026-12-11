@@ -26,6 +26,7 @@ import { useTranslation } from 'react-i18next'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Combobox } from '@/components/ui/combobox'
+import { MultiSelect } from '@/components/multi-select'
 import {
   Select,
   SelectContent,
@@ -40,6 +41,7 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { getGroups } from '@/features/users/api'
+import { getChannels } from '@/features/channels/api'
 import { useMediaQuery } from '@/hooks'
 import { getUserGroups } from '@/lib/api'
 import { requireServerSuccess } from '@/lib/server-error-message'
@@ -137,6 +139,34 @@ export function CommonLogsFilterBar<TData>(
     queryFn: async () => requireServerSuccess(await getUserGroups()),
     enabled: !isAdmin,
   })
+  const { data: channels } = useQuery({
+    queryKey: ['usage-log-channel-options'],
+    queryFn: async () => {
+      const firstPage = requireServerSuccess(
+        await getChannels({ p: 1, page_size: 100 })
+      ).data
+      const items = [...(firstPage?.items ?? [])]
+      const total = firstPage?.total ?? items.length
+      for (let page = 2; items.length < total; page++) {
+        const nextPage = requireServerSuccess(
+          await getChannels({ p: page, page_size: 100 })
+        ).data
+        const nextItems = nextPage?.items ?? []
+        if (nextItems.length === 0) break
+        items.push(...nextItems)
+      }
+      return items
+    },
+    enabled: isAdmin,
+  })
+  const channelOptions = useMemo(
+    () =>
+      (channels ?? []).map((channel) => ({
+        value: String(channel.id),
+        label: `#${channel.id} ${channel.name}`,
+      })),
+    [channels]
+  )
   const groupOptions = useMemo(() => {
     const groups = isAdmin
       ? (adminGroups?.data ?? [])
@@ -165,7 +195,7 @@ export function CommonLogsFilterBar<TData>(
         ? new Date(searchParams.startTime)
         : start,
       endTime: searchParams.endTime ? new Date(searchParams.endTime) : end,
-      channel: searchParams.channel || undefined,
+      channel: searchParams.channel ? String(searchParams.channel) : undefined,
       model: searchParams.model || undefined,
       token: searchParams.token || undefined,
       group: searchParams.group || undefined,
@@ -195,6 +225,13 @@ export function CommonLogsFilterBar<TData>(
     draft.sourceKey === searchState.sourceKey ? draft : searchState
   const filters = activeDraft.filters
   const logType = activeDraft.logType
+  const selectedChannels = useMemo(
+    () =>
+      filters.channel
+        ? [...new Set(String(filters.channel).split(',').filter(Boolean))]
+        : [],
+    [filters.channel]
+  )
 
   const handleChange = useCallback(
     (field: keyof CommonLogFilters, value: Date | string | undefined) => {
@@ -457,11 +494,23 @@ export function CommonLogsFilterBar<TData>(
       )}
       {isAdmin && (
         <LogsFilterField>
-          <LogsFilterInput
-            placeholder={t('Channel ID')}
-            value={filters.channel || ''}
-            onChange={(e) => handleChange('channel', e.target.value)}
-            onKeyDown={handleKeyDown}
+          <MultiSelect
+            options={channelOptions}
+            selected={selectedChannels}
+            filterOption={(_value, label, query) =>
+              label.toLowerCase().includes(query.trim().toLowerCase())
+            }
+            onChange={(values) =>
+              handleChange('channel', values.join(',') || undefined)
+            }
+            placeholder={t('Channel')}
+            emptyText={t('No matching items')}
+            renderSelectedSummary={(values) =>
+              values.length > 0
+                ? t('{{count}} selected', { count: values.length })
+                : t('Channel')
+            }
+            className='h-8 min-w-0 text-sm leading-5'
           />
         </LogsFilterField>
       )}

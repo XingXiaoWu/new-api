@@ -69,6 +69,8 @@ interface MultiSelectProps {
   createLabel?: string
   /** Empty state text. Defaults to "No matching items". */
   emptyText?: string
+  /** Custom search behaviour for options with separate values and labels. */
+  filterOption?: (value: string, label: string, query: string) => boolean
   /** Optional `id` to wire labels/aria-describedby to the input. */
   id?: string
   /** Disable the entire control. */
@@ -295,6 +297,16 @@ export function MultiSelect(props: MultiSelectProps) {
     <Combobox
       multiple
       items={items}
+      filter={
+        props.filterOption
+          ? (item, query) =>
+              props.filterOption?.(
+                item,
+                labelMap.get(item) ?? item,
+                query
+              ) ?? true
+          : undefined
+      }
       value={props.selected}
       onValueChange={handleValueChange}
       inputValue={inputValue}
