@@ -81,9 +81,248 @@ func setupManageUserTestDB(t *testing.T) *gorm.DB {
 	return db
 }
 
+func performBatchUsersRequest(t *testing.T, body string, identity service.AuthIdentity, proof string, role int) *httptest.ResponseRecorder {
+	t.Helper()
+	r := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(r)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/user/manage/batch", strings.NewReader(body))
+	c.Request.Header.Set("X-Security-Proof", proof)
+	c.Set("id", identity.UserID)
+	c.Set("role", role)
+	c.Set("session_id", identity.SessionID)
+	c.Set("auth_version", identity.UserAuthVersion)
+	c.Set("session_version", identity.SessionVersion)
+	BatchManageUsers(c)
+	return r
+}
+
+func TestBatchUsersActions(t *testing.T) {
+	for _, action := range []string{"enable", "disable", "delete"} {
+		t.Run(action, func(t *testing.T) {
+			db := setupManageUserTestDB(t)
+			require.NoError(t, db.AutoMigrate(&model.ExternalIdentityClaim{}, &model.Token{}, &model.TwoFABackupCode{}, &model.UserOAuthBinding{}))
+			users := []model.User{
+				{Username: "batch-one", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, AuthVersion: 1, AffCode: "batch-one"},
+				{Username: "batch-two", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, AuthVersion: 1, AffCode: "batch-two"},
+			}
+			if action == "enable" {
+				for i := range users {
+					users[i].Status = common.UserStatusDisabled
+				}
+			}
+			for i := range users {
+				require.NoError(t, db.Create(&users[i]).Error)
+				require.NoError(t, db.Create(&model.UserSession{SID: users[i].Username, UserID: users[i].Id, Version: 1, UserAuthVersion: 1, Status: model.UserSessionStatusActive, ExpiresAt: time.Now().Unix() + 3600}).Error)
+				require.NoError(t, db.Create(&model.UserAccessToken{UserId: users[i].Id, Name: users[i].Username, TokenHash: users[i].Username}).Error)
+			}
+			context := fmt.Sprintf(`{"user_ids":[%d,%d],"action":%q}`, users[0].Id, users[1].Id, action)
+			identity, proof := manageUserProof(t, db, service.VerificationOperation{Scope: service.VerificationScopeAdminUserBatch, Context: []byte(context)})
+			response := performBatchUsersRequest(t, context, identity, proof, common.RoleRootUser)
+			require.Contains(t, response.Body.String(), `"success":true`)
+			for _, user := range users {
+				var stored model.User
+				err := db.First(&stored, user.Id).Error
+				if action == "delete" {
+					assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+				} else {
+					require.NoError(t, err)
+					want := common.UserStatusEnabled
+					if action == "disable" {
+						want = common.UserStatusDisabled
+					}
+					assert.Equal(t, want, stored.Status)
+					assert.EqualValues(t, 2, stored.AuthVersion)
+				}
+				var active int64
+				require.NoError(t, db.Model(&model.UserSession{}).Where("user_id = ? AND status = ?", user.Id, model.UserSessionStatusActive).Count(&active).Error)
+				assert.Zero(t, active)
+				if action == "delete" {
+					require.NoError(t, db.Model(&model.UserAccessToken{}).Where("user_id = ?", user.Id).Count(&active).Error)
+					assert.Zero(t, active)
+				}
+			}
+			replay := performBatchUsersRequest(t, context, identity, proof, common.RoleRootUser)
+			assert.Contains(t, replay.Body.String(), `"SECURITY_PROOF_CONSUMED"`)
+		})
+	}
+}
+
+func TestBatchUsersRejectsMissingAndMismatchedProof(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	users := []model.User{
+		{Username: "bound-one", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, AuthVersion: 1, AffCode: "bound-one"},
+		{Username: "bound-two", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, AuthVersion: 1, AffCode: "bound-two"},
+	}
+	for i := range users {
+		require.NoError(t, db.Create(&users[i]).Error)
+	}
+	context := fmt.Sprintf(`{"user_ids":[%d,%d],"action":"disable"}`, users[0].Id, users[1].Id)
+	identity, proof := manageUserProof(t, db, service.VerificationOperation{Scope: service.VerificationScopeAdminUserBatch, Context: []byte(context)})
+	for _, tc := range []struct{ name, body, token string }{
+		{"missing proof", context, ""},
+		{"different action", strings.ReplaceAll(context, "disable", "enable"), proof},
+		{"different users", fmt.Sprintf(`{"user_ids":[%d],"action":"disable"}`, users[0].Id), proof},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := performBatchUsersRequest(t, tc.body, identity, tc.token, common.RoleRootUser)
+			assert.Contains(t, r.Body.String(), `"success":false`)
+			var enabled int64
+			require.NoError(t, db.Model(&model.User{}).Where("id IN ? AND status = ?", []int{users[0].Id, users[1].Id}, common.UserStatusEnabled).Count(&enabled).Error)
+			assert.EqualValues(t, 2, enabled)
+		})
+	}
+	// Context mismatches must not consume the legitimate proof.
+	assert.Contains(t, performBatchUsersRequest(t, context, identity, proof, common.RoleRootUser).Body.String(), `"success":true`)
+}
+
+func TestBatchUsersRejectsInvalidParameters(t *testing.T) {
+	setupManageUserTestDB(t)
+	for _, body := range []string{
+		`{"user_ids":[],"action":"enable"}`,
+		`{"user_ids":[1,1],"action":"disable"}`,
+		`{"user_ids":[0],"action":"delete"}`,
+		`{"user_ids":[-1],"action":"enable"}`,
+		`{"user_ids":[1],"action":"promote"}`,
+		`{"user_ids":[1.5],"action":"enable"}`,
+		`{"user_ids":[null],"action":"enable"}`,
+	} {
+		response := performBatchUsersRequest(t, body, service.AuthIdentity{}, "", common.RoleRootUser)
+		assert.Contains(t, response.Body.String(), `"success":false`)
+		assert.Contains(t, response.Body.String(), "Invalid parameters")
+	}
+	ids := make([]int, service.MaxAdminUserBatchSize+1)
+	for i := range ids {
+		ids[i] = i + 1
+	}
+	payload, err := common.Marshal(BatchManageUsersRequest{UserIDs: ids, Action: "enable"})
+	require.NoError(t, err)
+	response := performBatchUsersRequest(t, string(payload), service.AuthIdentity{}, "", common.RoleRootUser)
+	assert.Contains(t, response.Body.String(), "Invalid parameters")
+}
+
+func TestBatchUsersVerificationPolicy(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	identity, _ := manageUserProof(t, db, service.VerificationOperation{Scope: service.VerificationScopeAdminUserBatch, Context: []byte(`{"user_ids":[42],"action":"disable"}`)})
+	requirements, err := service.GetVerificationRequirements(identity, service.VerificationScopeAdminUserBatch)
+	require.NoError(t, err)
+	assert.Equal(t, []service.VerificationMethodOption{{Method: service.VerificationMethodPassword, Available: true}}, requirements.Methods)
+	require.NoError(t, db.Create(&model.TwoFA{UserId: identity.UserID, Secret: "JBSWY3DPEHPK3PXP", IsEnabled: true}).Error)
+	requirements, err = service.GetVerificationRequirements(identity, service.VerificationScopeAdminUserBatch)
+	require.NoError(t, err)
+	assert.Equal(t, []service.VerificationMethodOption{{Method: service.VerificationMethodTwoFA, Available: true}}, requirements.Methods)
+	require.NoError(t, db.Model(&model.User{}).Where("id = ?", identity.UserID).Update("role", common.RoleCommonUser).Error)
+	_, err = service.GetVerificationRequirements(identity, service.VerificationScopeAdminUserBatch)
+	assert.ErrorIs(t, err, service.ErrVerificationForbidden)
+}
+
+func TestBatchUsersChecksEveryTargetAndRollsBackWrites(t *testing.T) {
+	for _, failure := range []string{"same role", "root", "self", "missing", "deleted", "write failure"} {
+		t.Run(failure, func(t *testing.T) {
+			db := setupManageUserTestDB(t)
+			first := model.User{Username: "atomic-one", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, AuthVersion: 1, AffCode: "atomic-one"}
+			second := model.User{Username: "atomic-two", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, AuthVersion: 1, AffCode: "atomic-two"}
+			require.NoError(t, db.Create(&first).Error)
+			require.NoError(t, db.Create(&second).Error)
+			ids := []int{first.Id, second.Id}
+			role, actorID := common.RoleAdminUser, 9999
+			switch failure {
+			case "same role":
+				require.NoError(t, db.Model(&second).Update("role", common.RoleAdminUser).Error)
+			case "root":
+				require.NoError(t, db.Model(&second).Update("role", common.RoleRootUser).Error)
+				role = common.RoleRootUser
+			case "self":
+				actorID = second.Id
+			case "missing":
+				ids[1] = 99999
+			case "deleted":
+				require.NoError(t, db.Delete(&second).Error)
+			case "write failure":
+				require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:fail_second_batch_write", func(tx *gorm.DB) {
+					if current, ok := tx.Statement.Model.(*model.User); ok && current.Id == second.Id {
+						tx.AddError(errors.New("batch write failed"))
+					}
+				}))
+			}
+			_, err := model.BatchManageUsers(ids, "disable", actorID, role)
+			require.Error(t, err)
+			require.NoError(t, db.First(&first, first.Id).Error)
+			assert.Equal(t, common.UserStatusEnabled, first.Status)
+			assert.EqualValues(t, 1, first.AuthVersion)
+		})
+	}
+}
+
 func performManageUserRequest(t *testing.T, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	return performVerifiedManageUserRequest(t, body, service.AuthIdentity{UserID: 9999}, "")
+}
+
+func TestUpdateUserHistoricalUsedQuota(t *testing.T) {
+	for _, tc := range []struct {
+		name, field                    string
+		operatorRole, targetRole, want int
+		failWrite, success             bool
+	}{
+		{name: "set usage", field: `,"used_quota":500`, want: 500, success: true},
+		{name: "clear usage", field: `,"used_quota":0`, want: 0, success: true},
+		{name: "omitted preserves usage", want: 200, success: true},
+		{name: "null preserves usage", field: `,"used_quota":null`, want: 200, success: true},
+		{name: "negative rejected", field: `,"used_quota":-1`, want: 200},
+		{name: "fraction rejected", field: `,"used_quota":1.5`, want: 200},
+		{name: "unsafe integer rejected", field: `,"used_quota":9007199254740992`, want: 200},
+		{name: "string rejected", field: `,"used_quota":"0"`, want: 200},
+		{name: "peer admin rejected", field: `,"used_quota":0`, operatorRole: common.RoleAdminUser, targetRole: common.RoleAdminUser, want: 200},
+		{name: "higher role rejected", field: `,"used_quota":0`, operatorRole: common.RoleAdminUser, targetRole: common.RoleRootUser, want: 200},
+		{name: "write failure rolls back profile", field: `,"used_quota":500`, want: 200, failWrite: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupManageUserTestDB(t)
+			previousMaster := common.IsMasterNode
+			common.IsMasterNode = false
+			t.Cleanup(func() { common.IsMasterNode = previousMaster })
+			require.NoError(t, db.AutoMigrate(&model.SystemTask{}))
+			require.NoError(t, authz.Init(db))
+			operatorRole := tc.operatorRole
+			if operatorRole == 0 {
+				operatorRole = common.RoleRootUser
+			}
+			createQuotaTestOperator(t, db, operatorRole)
+			targetRole := tc.targetRole
+			if targetRole == 0 {
+				targetRole = common.RoleCommonUser
+			}
+			user := model.User{Username: "usage-owner", DisplayName: "Before", Role: targetRole, Status: common.UserStatusEnabled, Group: "default", Quota: 1000, UsedQuota: 200, RequestCount: 3, AuthVersion: 1, AffCode: "usage-owner-aff"}
+			require.NoError(t, db.Create(&user).Error)
+			if tc.failWrite {
+				require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:fail_used_quota", func(tx *gorm.DB) {
+					if updates, ok := tx.Statement.Dest.(map[string]any); ok {
+						if _, exists := updates["used_quota"]; exists {
+							tx.AddError(errors.New("usage write failed"))
+						}
+					}
+				}))
+			}
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPut, "/api/user/", strings.NewReader(fmt.Sprintf(`{"id":%d,"username":"usage-owner","display_name":"After","group":"default"%s}`, user.Id, tc.field)))
+			c.Set("id", 9999)
+			c.Set("role", operatorRole)
+			c.Set("username", "root-operator")
+			UpdateUser(c)
+			require.Contains(t, recorder.Body.String(), fmt.Sprintf(`"success":%t`, tc.success))
+			require.NoError(t, db.First(&user, user.Id).Error)
+			assert.Equal(t, tc.want, user.UsedQuota)
+			assert.Equal(t, 1000, user.Quota)
+			assert.Equal(t, 3, user.RequestCount)
+			assert.EqualValues(t, 1, user.AuthVersion)
+			if tc.success {
+				assert.Equal(t, "After", user.DisplayName)
+			} else {
+				assert.Equal(t, "Before", user.DisplayName)
+			}
+		})
+	}
 }
 
 // performVerifiedManageUserRequest drives ManageUser as the root operator from

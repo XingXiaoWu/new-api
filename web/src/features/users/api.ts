@@ -33,6 +33,7 @@ import type {
   SearchUsersParams,
   UserFormData,
   ManageUserAction,
+  BatchUserAction,
   ManageUserQuotaPayload,
   ApiResponse,
 } from './types'
@@ -192,6 +193,19 @@ export async function manageUser(
   const res = await api.post(
     '/api/user/manage',
     { id, action },
+    securityProofConfig(proofToken)
+  )
+  return res.data
+}
+
+export async function batchManageUsers(
+  userIds: number[],
+  action: BatchUserAction,
+  proofToken: string
+): Promise<ApiResponse> {
+  const res = await api.post(
+    '/api/user/manage/batch',
+    { user_ids: userIds, action },
     securityProofConfig(proofToken)
   )
   return res.data

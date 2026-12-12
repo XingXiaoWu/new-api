@@ -587,6 +587,29 @@ func TestAccessTokenIdentityAndSingleLookup(t *testing.T) {
 	}
 }
 
+func TestAdminAuthBatchUserRouteRequiresWriteScope(t *testing.T) {
+	setupDashboardAuthMiddlewareTest(t)
+	gin.SetMode(gin.TestMode)
+	user := createMiddlewarePATUser(t, "batch-route-admin", "batch-route-legacy")
+	require.NoError(t, model.DB.Model(user).Update("role", common.RoleAdminUser).Error)
+	readOnly, _ := createMiddlewareScopedToken(t, user.Id, 0, "user:read")
+	write, _ := createMiddlewareScopedToken(t, user.Id, 0, "user:write")
+	router := gin.New()
+	router.POST("/api/user/manage/batch", AdminAuth(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	for _, tc := range []struct {
+		token  string
+		status int
+	}{
+		{readOnly, http.StatusForbidden}, {write, http.StatusNoContent},
+	} {
+		r := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/user/manage/batch", nil)
+		req.Header.Set("Authorization", "Bearer "+tc.token)
+		router.ServeHTTP(r, req)
+		assert.Equal(t, tc.status, r.Code, r.Body.String())
+	}
+}
+
 func TestAPIKeyFromWebSocketSubprotocol(t *testing.T) {
 	tests := []struct {
 		name      string

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -650,12 +651,16 @@ func GetUserModels(c *gin.Context) {
 }
 
 func UpdateUser(c *gin.Context) {
-	var updatedUser model.User
-	err := common.DecodeJson(c.Request.Body, &updatedUser)
-	if err != nil || updatedUser.Id == 0 {
+	var request struct {
+		model.User
+		UsedQuota *int `json:"used_quota"`
+	}
+	err := common.DecodeJson(c.Request.Body, &request)
+	if err != nil || request.Id == 0 || (request.UsedQuota != nil && (*request.UsedQuota < 0 || *request.UsedQuota > common.MaxWalletQuota)) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
+	updatedUser := request.User
 	updatedUser.Username = strings.TrimSpace(updatedUser.Username)
 	if updatedUser.Username == "" {
 		common.ApiErrorT(c, "Invalid parameters")
@@ -700,6 +705,12 @@ func UpdateUser(c *gin.Context) {
 	if err := model.DB.Transaction(func(tx *gorm.DB) error {
 		if err := updatedUser.EditWithTx(tx, updatePassword); err != nil {
 			return err
+		}
+		if request.UsedQuota != nil {
+			if err := tx.Model(&model.User{}).Where("id = ?", updatedUser.Id).Update("used_quota", *request.UsedQuota).Error; err != nil {
+				return err
+			}
+			auditParams["used_quota"] = *request.UsedQuota
 		}
 		touched, err := updateAdminPermissionsForUserInTx(c, tx, updatedUser.Id, originUser.Role, updatedUser.AdminPermissions)
 		authzTouched = touched
@@ -1238,6 +1249,55 @@ func ManageUser(c *gin.Context) {
 		"data":    clearUser,
 	})
 	return
+}
+
+type BatchManageUsersRequest struct {
+	UserIDs []int  `json:"user_ids"`
+	Action  string `json:"action"`
+}
+
+// BatchManageUsers applies one verified action to a bounded, explicit set of users.
+func BatchManageUsers(c *gin.Context) {
+	var req BatchManageUsersRequest
+	if err := common.DecodeJson(c.Request.Body, &req); err != nil || len(req.UserIDs) == 0 || len(req.UserIDs) > service.MaxAdminUserBatchSize {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if req.Action != "disable" && req.Action != "enable" && req.Action != "delete" {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	slices.Sort(req.UserIDs)
+	for i, id := range req.UserIDs {
+		if id <= 0 || (i > 0 && req.UserIDs[i-1] == id) {
+			common.ApiErrorT(c, "Invalid parameters")
+			return
+		}
+	}
+
+	context := service.AdminUserBatchContext{UserIDs: req.UserIDs, Action: req.Action}
+	authorization := requireAdminUserProof(c, service.VerificationScopeAdminUserBatch, context)
+	if authorization == nil {
+		return
+	}
+	results, err := model.BatchManageUsers(req.UserIDs, req.Action, c.GetInt("id"), c.GetInt("role"))
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	for _, result := range results {
+		event := "user.manage"
+		if req.Action == "delete" {
+			event = "user.delete"
+		}
+		recordManageAuditFor(c, result.User.Id, event, map[string]any{
+			"username": result.User.Username, "id": result.User.Id, "action": req.Action,
+			"batch": true, "verification_method": authorization.Method,
+			"revoked_access_tokens": result.RevokedAccessTokens,
+		})
+	}
+
+	c.JSON(http.StatusOK, gin.H{"success": true, "message": ""})
 }
 
 type topUpRequest struct {

@@ -786,6 +786,13 @@ func TestSecurityEnrollmentOperationContext(t *testing.T) {
 		{"admin user zero", "admin.user.delete", `{"user_id":0}`, service.ErrVerificationContextInvalid},
 		{"admin user extra field", "admin.user.update", `{"user_id":7,"password":"x"}`, service.ErrVerificationContextInvalid},
 		{"admin manage", "admin.user.manage", `{"user_id":7,"action":"promote"}`, nil},
+		{"admin batch", "admin.user.batch", `{"user_ids":[7,8],"action":"delete"}`, nil},
+		{"admin batch empty", "admin.user.batch", `{"user_ids":[],"action":"enable"}`, service.ErrVerificationContextInvalid},
+		{"admin batch null id", "admin.user.batch", `{"user_ids":[null],"action":"enable"}`, service.ErrVerificationContextInvalid},
+		{"admin batch duplicate", "admin.user.batch", `{"user_ids":[7,7],"action":"enable"}`, service.ErrVerificationContextInvalid},
+		{"admin batch zero", "admin.user.batch", `{"user_ids":[0],"action":"enable"}`, service.ErrVerificationContextInvalid},
+		{"admin batch invalid action", "admin.user.batch", `{"user_ids":[7],"action":"promote"}`, service.ErrVerificationContextInvalid},
+		{"admin batch extra field", "admin.user.batch", `{"user_ids":[7],"action":"enable","user_id":8}`, service.ErrVerificationContextInvalid},
 		{"admin manage quota", "admin.user.manage", `{"user_id":7,"action":"add_quota"}`, service.ErrVerificationContextInvalid},
 		{"admin manage delete", "admin.user.manage", `{"user_id":7,"action":"delete"}`, service.ErrVerificationContextInvalid},
 		{"admin binding type", "admin.user.binding.clear", `{"user_id":7,"binding_type":"github"}`, nil},
@@ -815,6 +822,11 @@ func TestSecurityEnrollmentOperationContext(t *testing.T) {
 	unsortedGrant, err := service.BindVerificationOperation(service.VerificationOperation{Scope: "access_token.generate", Context: []byte(`{"expires_at":0,"scopes":["usage:read"," profile:read","usage:read"]}`)})
 	require.NoError(t, err)
 	assert.Equal(t, sortedGrant, unsortedGrant, "a grant binds as a set")
+	sortedBatch, err := service.BindVerificationOperation(service.VerificationOperation{Scope: "admin.user.batch", Context: []byte(`{"user_ids":[7,8],"action":"disable"}`)})
+	require.NoError(t, err)
+	unsortedBatch, err := service.BindVerificationOperation(service.VerificationOperation{Scope: "admin.user.batch", Context: []byte(`{"user_ids":[8,7],"action":"disable"}`)})
+	require.NoError(t, err)
+	assert.Equal(t, sortedBatch, unsortedBatch, "batch user IDs bind as a set")
 }
 
 func TestSecurityEnrollmentChannelProofRejectsMismatchesBeforeConsumption(t *testing.T) {

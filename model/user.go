@@ -997,42 +997,141 @@ func (user *User) HardDelete() (int64, error) {
 	if user.Id == 0 {
 		return 0, common.NewMessage("ID is empty!")
 	}
-	var tokens []Token
-	var deletedAuthVersion int64
-	var revokedAccessTokens int64
+	var effects userHardDeleteEffects
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var err error
-		deletedAuthVersion, err = IncrementUserAuthVersionWithTx(tx, user.Id)
-		if err != nil {
-			return err
-		}
-		revokedAccessTokens, err = DeleteUserAccessTokensWithTx(tx, user.Id)
-		if err != nil {
-			return err
-		}
-		if common.RedisEnabled {
-			if err := tx.Unscoped().Select("id", commonKeyCol).Where("user_id = ?", user.Id).Find(&tokens).Error; err != nil {
-				return err
-			}
-		}
-		if err := deleteUserAuthenticationData(tx, user.Id); err != nil {
-			return err
-		}
-		return tx.Unscoped().Delete(user).Error
+		effects, err = user.hardDeleteWithTx(tx)
+		return err
 	})
 	if err != nil {
 		return 0, err
 	}
-	if err := publishCommittedUserAuthVersion(user.Id, deletedAuthVersion); err != nil {
+	user.publishHardDelete(effects)
+	return effects.revokedAccessTokens, nil
+}
+
+type userHardDeleteEffects struct {
+	tokens              []Token
+	authVersion         int64
+	revokedAccessTokens int64
+}
+
+func (user *User) hardDeleteWithTx(tx *gorm.DB) (userHardDeleteEffects, error) {
+	var effects userHardDeleteEffects
+	var err error
+	effects.authVersion, err = IncrementUserAuthVersionWithTx(tx, user.Id)
+	if err != nil {
+		return effects, err
+	}
+	effects.revokedAccessTokens, err = DeleteUserAccessTokensWithTx(tx, user.Id)
+	if err != nil {
+		return effects, err
+	}
+	if common.RedisEnabled {
+		if err := tx.Unscoped().Select("id", commonKeyCol).Where("user_id = ?", user.Id).Find(&effects.tokens).Error; err != nil {
+			return effects, err
+		}
+	}
+	if err := deleteUserAuthenticationData(tx, user.Id); err != nil {
+		return effects, err
+	}
+	return effects, tx.Unscoped().Delete(user).Error
+}
+
+func (user *User) publishHardDelete(effects userHardDeleteEffects) {
+	if err := publishCommittedUserAuthVersion(user.Id, effects.authVersion); err != nil {
 		common.SysError(common.LogText("failed to publish auth tombstone after hard deleting user %d: %v", user.Id, err))
 	}
-	if err := invalidateTokensCache(tokens); err != nil {
+	if err := invalidateTokensCache(effects.tokens); err != nil {
 		common.SysError(common.LogText("failed to invalidate token cache after hard deleting user %d: %v", user.Id, err))
 	}
 	if err := invalidateUserCache(user.Id); err != nil {
 		common.SysError(common.LogText("failed to invalidate user cache after hard deleting user %d: %v", user.Id, err))
 	}
-	return revokedAccessTokens, nil
+}
+
+type BatchUserResult struct {
+	User                User
+	RevokedAccessTokens int64
+}
+
+// BatchManageUsers checks every target under lock before writing anything.
+// Database changes roll back as a unit; cache effects are published only after commit.
+func BatchManageUsers(ids []int, action string, operatorID, operatorRole int) ([]BatchUserResult, error) {
+	if len(ids) == 0 || operatorRole < common.RoleAdminUser || (action != "enable" && action != "disable" && action != "delete") {
+		return nil, common.NewMessage("Invalid parameters")
+	}
+	var users []User
+	results := make([]BatchUserResult, len(ids))
+	effects := make([]userHardDeleteEffects, len(ids))
+	changed := make([]bool, len(ids))
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockForUpdate(tx).Where("id IN ?", ids).Order("id").Find(&users).Error; err != nil {
+			return err
+		}
+		if len(users) != len(ids) {
+			return common.NewMessage("User does not exist")
+		}
+		for _, user := range users {
+			if operatorRole <= user.Role {
+				return common.NewMessage("No permission to update users of same or higher permission level")
+			}
+			if user.Id == operatorID {
+				return common.NewMessage("No permission to update users of same or higher permission level")
+			}
+		}
+		for i := range users {
+			user := &users[i]
+			if action == "delete" {
+				var err error
+				effects[i], err = user.hardDeleteWithTx(tx)
+				if err != nil {
+					return err
+				}
+				results[i] = BatchUserResult{User: *user, RevokedAccessTokens: effects[i].revokedAccessTokens}
+				continue
+			}
+			status := common.UserStatusEnabled
+			if action == "disable" {
+				status = common.UserStatusDisabled
+			}
+			changed[i] = user.Status != status
+			if changed[i] {
+				// Update only the intended status, never stale profile or billing fields.
+				update := User{Id: user.Id, Status: status}
+				if err := update.UpdateWithTx(tx, false); err != nil {
+					return err
+				}
+				user.Status = status
+				user.AuthVersion = update.AuthVersion
+			}
+			results[i] = BatchUserResult{User: *user}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	for i := range users {
+		user := &users[i]
+		if action == "delete" {
+			user.publishHardDelete(effects[i])
+			continue
+		}
+		if !changed[i] {
+			continue
+		}
+		if err := PublishUserAuthCache(user.Id); err != nil {
+			common.SysError(err.Error())
+		}
+		if _, err := RevokeAllUserSessions(user.Id, "user_security_changed"); err != nil {
+			common.SysError(err.Error())
+		}
+		if err := InvalidateUserTokensCache(user.Id); err != nil {
+			common.SysError(err.Error())
+		}
+	}
+	return results, nil
 }
 
 func deleteUserAuthenticationData(tx *gorm.DB, userId int) error {

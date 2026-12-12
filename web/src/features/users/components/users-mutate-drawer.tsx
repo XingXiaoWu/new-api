@@ -191,6 +191,12 @@ export function UsersMutateDrawer({
         permissionCatalog
       )
       if (
+        data.used_quota_dollars ===
+        form.formState.defaultValues?.used_quota_dollars
+      ) {
+        delete payload.used_quota
+      }
+      if (
         isUpdate &&
         payload.admin_permissions &&
         JSON.stringify(payload.admin_permissions) ===
@@ -485,6 +491,36 @@ export function UsersMutateDrawer({
                         </div>
                         <FormDescription>
                           {formatQuota(parseQuotaFromDollars(field.value || 0))}
+                        </FormDescription>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
+
+                  <FormField
+                    control={form.control}
+                    name='used_quota_dollars'
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel>
+                          {t('Historical used quota')} ({currencyLabel})
+                        </FormLabel>
+                        <FormControl>
+                          <Input
+                            {...field}
+                            type='number'
+                            min={0}
+                            step={tokensOnly ? 1 : 'any'}
+                            value={field.value ?? ''}
+                            onChange={(event) =>
+                              field.onChange(event.target.valueAsNumber)
+                            }
+                          />
+                        </FormControl>
+                        <FormDescription>
+                          {t(
+                            'Changes historical usage only; balance and usage logs stay unchanged.'
+                          )}
                         </FormDescription>
                         <FormMessage />
                       </FormItem>

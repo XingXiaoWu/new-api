@@ -42,6 +42,7 @@ const (
 	VerificationScopeAdminUserUpdate       = "admin.user.update"
 	VerificationScopeAdminUserDelete       = "admin.user.delete"
 	VerificationScopeAdminUserManage       = "admin.user.manage"
+	VerificationScopeAdminUserBatch        = "admin.user.batch"
 	VerificationScopeAdminUserPasskeyReset = "admin.user.passkey.reset"
 	VerificationScopeAdminUserTwoFADisable = "admin.user.2fa.disable"
 	VerificationScopeAdminUserBindingClear = "admin.user.binding.clear"
@@ -90,6 +91,15 @@ type AdminUserManageContext struct {
 	UserID int    `json:"user_id"`
 	Action string `json:"action"`
 }
+
+// AdminUserBatchContext binds one proof to the exact selected users and action.
+// IDs are normalized as a sorted, duplicate-free set before hashing.
+type AdminUserBatchContext struct {
+	UserIDs []int  `json:"user_ids"`
+	Action  string `json:"action"`
+}
+
+const MaxAdminUserBatchSize = 100
 
 // AdminUserBindingContext names exactly one binding: a built-in binding type
 // or a custom OAuth provider ID.
@@ -207,6 +217,21 @@ func BindVerificationOperation(operation VerificationOperation) (VerificationBin
 	case VerificationScopeAdminUserManage:
 		var context AdminUserManageContext
 		if len(fields) != 2 || common.Unmarshal(operation.Context, &context) != nil || context.UserID <= 0 || !slices.Contains(adminUserManageActions, context.Action) {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		normalized = context
+	case VerificationScopeAdminUserBatch:
+		var context AdminUserBatchContext
+		if len(fields) != 2 || common.Unmarshal(operation.Context, &context) != nil || !slices.Contains([]string{"disable", "enable", "delete"}, context.Action) || len(context.UserIDs) == 0 || len(context.UserIDs) > MaxAdminUserBatchSize {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		for _, id := range context.UserIDs {
+			if id <= 0 {
+				return VerificationBinding{}, ErrVerificationContextInvalid
+			}
+		}
+		slices.Sort(context.UserIDs)
+		if len(slices.Compact(context.UserIDs)) != len(context.UserIDs) {
 			return VerificationBinding{}, ErrVerificationContextInvalid
 		}
 		normalized = context
@@ -330,7 +355,8 @@ func securityVerificationPolicy(scope string, state model.UserVerificationState)
 		VerificationScopePasswordSet, VerificationScopePasswordChange, VerificationScopeAccountDelete,
 		VerificationScopeAdminUserCreate, VerificationScopeAdminUserUpdate, VerificationScopeAdminUserDelete,
 		VerificationScopeAdminUserManage, VerificationScopeAdminUserPasskeyReset,
-		VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear:
+		VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear,
+		VerificationScopeAdminUserBatch:
 		if scope == VerificationScopeAccountDelete && state.Role == common.RoleRootUser {
 			return nil, ErrVerificationForbidden
 		}
@@ -395,7 +421,8 @@ func GetVerificationRequirements(identity AuthIdentity, scope string) (*Verifica
 			case VerificationScopeAccountBind, VerificationScopeAccountUnbind, VerificationScopePasswordSet, VerificationScopePasswordChange, VerificationScopeAccountDelete,
 				VerificationScopeAdminUserCreate, VerificationScopeAdminUserUpdate, VerificationScopeAdminUserDelete,
 				VerificationScopeAdminUserManage, VerificationScopeAdminUserPasskeyReset,
-				VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear:
+				VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear,
+				VerificationScopeAdminUserBatch:
 				methods[i].Available, methods[i].Reason = false, "Password authentication is disabled."
 			}
 		}

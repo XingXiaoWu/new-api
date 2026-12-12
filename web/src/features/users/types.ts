@@ -123,6 +123,7 @@ export interface UserFormData {
   password?: string
   role?: number // Only used when creating user
   quota?: number // Only used when updating user
+  used_quota?: number // Only used when updating historical usage
   group?: string // Only used when updating user
   remark?: string // Only used when updating user
   admin_permissions?: AdminPermissionMatrix
@@ -135,6 +136,8 @@ export type ManageUserAction =
   | 'disable'
   | 'delete'
   | 'add_quota'
+
+export type BatchUserAction = 'enable' | 'disable' | 'delete'
 
 export type QuotaAdjustMode = 'add' | 'subtract' | 'override'
 
