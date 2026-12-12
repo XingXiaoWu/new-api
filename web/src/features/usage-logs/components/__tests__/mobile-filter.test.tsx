@@ -313,6 +313,33 @@ it.each([
   }
 )
 
+it.each([
+  { now: new Date(2026, 11, 12, 14), previous: new Date(2026, 11, 11) },
+  { now: new Date(2026, 0, 1, 0, 1), previous: new Date(2025, 11, 31) },
+  { now: new Date(2024, 2, 1, 12), previous: new Date(2024, 1, 29) },
+])(
+  'selects the complete previous local day from $now and closes the picker',
+  async ({ now, previous }) => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(now)
+    i18next.addResourceBundle('zh', 'translation', zh.translation, true, true)
+    await i18next.changeLanguage('zh')
+    const user = userEvent.setup()
+    const onChange = vi.fn()
+    render(<CompactDateTimeRangePicker onChange={onChange} />)
+    await user.click(screen.getByRole('button', { name: '时间范围' }))
+    await user.click(screen.getByRole('button', { name: '昨天' }))
+    const end = new Date(previous)
+    end.setHours(23, 59, 59, 999)
+    expect(onChange).toHaveBeenCalledExactlyOnceWith({ start: previous, end })
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('button', { name: '昨天' })
+      ).not.toBeInTheDocument()
+    )
+  }
+)
+
 it('keeps the seconds of the current range when it is confirmed again', async () => {
   const user = userEvent.setup()
   const onChange = vi.fn()
