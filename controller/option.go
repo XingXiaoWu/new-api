@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -140,6 +142,51 @@ type OptionUpdateRequest struct {
 	Value any    `json:"value"`
 }
 
+var customNavTabID = regexp.MustCompile("^[a-zA-Z0-9_-]+$")
+
+func validCustomNavTabs(value string) bool {
+	if strings.TrimSpace(value) == "" {
+		return true
+	}
+	var modules map[string]any
+	if common.UnmarshalJsonStr(value, &modules) != nil {
+		return false
+	}
+	raw, exists := modules["customTabs"]
+	if !exists {
+		return true
+	}
+	tabs, ok := raw.([]any)
+	if !ok {
+		return false
+	}
+	ids := make(map[string]bool, len(tabs))
+	for _, rawTab := range tabs {
+		tab, ok := rawTab.(map[string]any)
+		if !ok {
+			return false
+		}
+		id, _ := tab["id"].(string)
+		title, _ := tab["title"].(string)
+		content, _ := tab["content"].(string)
+		if !customNavTabID.MatchString(id) || ids[id] || strings.TrimSpace(title) == "" || strings.TrimSpace(content) == "" {
+			return false
+		}
+		ids[id] = true
+		switch tab["type"] {
+		case "html":
+		case "link", "iframe":
+			address, err := url.Parse(strings.TrimSpace(content))
+			if err != nil || address.Hostname() == "" || (address.Scheme != "http" && address.Scheme != "https") {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func UpdatePasskeyDomains(c *gin.Context) {
 	var request struct {
 		RPID                *string `json:"rp_id"`
@@ -225,6 +272,11 @@ func UpdateOption(c *gin.Context) {
 		}
 	}
 	switch option.Key {
+	case "HeaderNavModules":
+		if !validCustomNavTabs(option.Value.(string)) {
+			common.ApiErrorT(c, "Invalid parameters")
+			return
+		}
 	case "GitHubOAuthEnabled":
 		if option.Value == "true" && common.GitHubClientId == "" {
 			common.ApiErrorT(c, "Cannot enable {{provider}}. Enter the {{provider}} Client ID and Client Secret first.", map[string]any{"provider": "GitHub OAuth"})

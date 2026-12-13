@@ -91,6 +91,8 @@ export type SidebarData = {
  * Top navigation link type
  */
 export type TopNavLink = {
+  /** Custom tab identifier. Its title is administrator-provided text. */
+  id?: string
   title: string
   href: string
   isActive?: boolean

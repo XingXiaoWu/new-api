@@ -25,6 +25,7 @@ import { useStatus } from '@/hooks/use-status'
 import { api } from '@/lib/api'
 import {
   getModuleAccessForGuard,
+  parseHeaderNavModulesFromStatus,
   type HeaderNavModule,
 } from '@/lib/nav-modules'
 import {
@@ -33,6 +34,63 @@ import {
   statusQueryOptions,
 } from '@/lib/status-query'
 import { useSystemConfigStore } from '@/stores/system-config-store'
+
+describe('custom header navigation tabs', () => {
+  test('legacy settings keep built-in flags and default to no custom tabs', () => {
+    const modules = parseHeaderNavModulesFromStatus({
+      HeaderNavModules: '{"pricing":false}',
+    })
+    expect(modules.pricing.enabled).toBe(false)
+    expect(modules.customTabs).toEqual([])
+  })
+
+  test('configured tabs retain their order and content when loaded from status', () => {
+    const customTabs = [
+      {
+        id: 'help',
+        title: 'Help',
+        type: 'link',
+        content: 'https://example.com/help',
+      },
+      {
+        id: 'notice',
+        title: 'Notice',
+        type: 'html',
+        content: '<p>Welcome</p>',
+      },
+      {
+        id: 'report',
+        title: 'Report',
+        type: 'iframe',
+        content: 'https://example.com/report',
+      },
+    ]
+    expect(
+      parseHeaderNavModulesFromStatus({
+        HeaderNavModules: JSON.stringify({ customTabs }),
+      }).customTabs
+    ).toEqual(customTabs)
+  })
+
+  test('tabs with invalid destinations or duplicate IDs are skipped', () => {
+    const validTab = {
+      id: 'help',
+      title: 'Help',
+      type: 'link',
+      content: 'https://example.com/help',
+    }
+    const customTabs = [
+      validTab,
+      { ...validTab, id: 'bad-link', content: 'https:example.com' },
+      { ...validTab, id: 'bad-frame', type: 'iframe', content: 'about:blank' },
+      { ...validTab, title: 'Duplicate' },
+    ]
+    expect(
+      parseHeaderNavModulesFromStatus({ HeaderNavModules: { customTabs } })
+        .customTabs
+    ).toEqual([validTab])
+  })
+})
 
 /**
  * Guards the deduplication contract of the shared `['status']` query: several

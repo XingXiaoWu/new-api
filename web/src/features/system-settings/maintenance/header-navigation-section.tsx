@@ -17,20 +17,33 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
+import { nanoid } from 'nanoid'
 import { useEffect, useMemo } from 'react'
-import { useForm } from 'react-hook-form'
+import { useFieldArray, useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import * as z from 'zod'
 
+import { Button } from '@/components/ui/button'
 import {
   Form,
   FormControl,
   FormDescription,
   FormField,
+  FormItem,
   FormLabel,
   FormMessage,
 } from '@/components/ui/form'
+import { Input } from '@/components/ui/input'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
+import { Textarea } from '@/components/ui/textarea'
+import { isCustomNavUrl } from '@/lib/nav-modules'
 
 import {
   SettingsControlChildren,
@@ -57,6 +70,33 @@ const headerNavSchema = z.object({
   rankingsRequireAuth: z.boolean(),
   docs: z.boolean(),
   about: z.boolean(),
+  customTabs: z.array(
+    z
+      .object({
+        id: z.string(),
+        title: z
+          .string()
+          .refine((value) => !!value.trim(), 'This field is required'),
+        type: z.enum(['link', 'html', 'iframe']),
+        content: z.string(),
+      })
+      .superRefine((tab, ctx) => {
+        const content = tab.content.trim()
+        if (!content) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['content'],
+            message: 'This field is required',
+          })
+        } else if (tab.type !== 'html' && !isCustomNavUrl(content)) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['content'],
+            message: 'Enter an absolute http(s) URL.',
+          })
+        }
+      })
+  ),
 })
 
 type HeaderNavFormValues = z.infer<typeof headerNavSchema>
@@ -95,6 +135,7 @@ const toFormValues = (config: HeaderNavModulesConfig): HeaderNavFormValues => ({
     config.about === undefined
       ? HEADER_NAV_DEFAULT.about
       : Boolean(config.about),
+  customTabs: config.customTabs,
 })
 
 export function HeaderNavigationSection({
@@ -102,13 +143,22 @@ export function HeaderNavigationSection({
   initialSerialized,
 }: HeaderNavigationSectionProps) {
   const { t } = useTranslation()
+  const tabTypes = {
+    link: t('External link'),
+    html: t('HTML content'),
+    iframe: t('Embedded iframe'),
+  }
   const updateOption = useUpdateOption()
   const formDefaults = useMemo(() => toFormValues(config), [config])
-
   const form = useForm<HeaderNavFormValues>({
     resolver: zodResolver(headerNavSchema),
     defaultValues: formDefaults,
   })
+  const { fields, append, remove } = useFieldArray({
+    control: form.control,
+    name: 'customTabs',
+  })
+  const customTabs = form.watch('customTabs')
 
   useEffect(() => {
     form.reset(formDefaults)
@@ -131,6 +181,11 @@ export function HeaderNavigationSection({
         enabled: values.rankingsEnabled,
         requireAuth: values.rankingsRequireAuth,
       },
+      customTabs: values.customTabs.map((tab) => ({
+        ...tab,
+        title: tab.title.trim(),
+        content: tab.type === 'html' ? tab.content : tab.content.trim(),
+      })),
     }
 
     const serialized = serializeHeaderNavModules(payload)
@@ -149,7 +204,7 @@ export function HeaderNavigationSection({
   }
 
   const simpleModules: Array<{
-    key: keyof HeaderNavFormValues
+    key: 'home' | 'console' | 'docs' | 'about'
     title: string
     description: string
   }> = [
@@ -176,8 +231,8 @@ export function HeaderNavigationSection({
   ]
 
   const accessModules: Array<{
-    enabledKey: keyof HeaderNavFormValues
-    requireAuthKey: keyof HeaderNavFormValues
+    enabledKey: 'pricingEnabled' | 'rankingsEnabled'
+    requireAuthKey: 'pricingRequireAuth' | 'rankingsRequireAuth'
     requireAuthDependsOn: 'pricingEnabled' | 'rankingsEnabled'
     title: string
     description: string
@@ -243,7 +298,6 @@ export function HeaderNavigationSection({
               />
             ))}
           </div>
-
           <div className='grid gap-4 lg:grid-cols-2'>
             {accessModules.map((module) => (
               <SettingsControlGroup key={module.enabledKey}>
@@ -294,6 +348,106 @@ export function HeaderNavigationSection({
               </SettingsControlGroup>
             ))}
           </div>
+          <section className='space-y-3'>
+            <h3 className='text-sm font-medium'>
+              {t('Custom navigation tabs')}
+            </h3>
+            {fields.map((tab, index) => {
+              const isHtml = customTabs[index]?.type === 'html'
+              return (
+                <div key={tab.id} className='space-y-3 rounded-lg border p-3'>
+                  <div className='grid items-start gap-3 sm:grid-cols-[1fr_1fr_auto]'>
+                    <FormField
+                      control={form.control}
+                      name={`customTabs.${index}.title`}
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>{t('Tab title')}</FormLabel>
+                          <FormControl>
+                            <Input {...field} />
+                          </FormControl>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                    <FormField
+                      control={form.control}
+                      name={`customTabs.${index}.type`}
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>{t('Type')}</FormLabel>
+                          <Select
+                            value={field.value}
+                            onValueChange={field.onChange}
+                            items={Object.entries(tabTypes).map(
+                              ([value, label]) => ({ value, label })
+                            )}
+                          >
+                            <FormControl>
+                              <SelectTrigger className='w-full' ref={field.ref}>
+                                <SelectValue />
+                              </SelectTrigger>
+                            </FormControl>
+                            <SelectContent>
+                              <SelectItem value='link'>
+                                {t('External link')}
+                              </SelectItem>
+                              <SelectItem value='html'>
+                                {t('HTML content')}
+                              </SelectItem>
+                              <SelectItem value='iframe'>
+                                {t('Embedded iframe')}
+                              </SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </FormItem>
+                      )}
+                    />
+                    <Button
+                      type='button'
+                      variant='outline'
+                      className='sm:mt-6'
+                      onClick={() => remove(index)}
+                    >
+                      {t('Remove')}
+                    </Button>
+                  </div>
+                  <FormField
+                    control={form.control}
+                    name={`customTabs.${index}.content`}
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel>
+                          {isHtml ? t('HTML content') : t('URL')}
+                        </FormLabel>
+                        <FormControl>
+                          {isHtml ? (
+                            <Textarea rows={4} {...field} />
+                          ) : (
+                            <Input
+                              inputMode='url'
+                              placeholder='https://example.com'
+                              {...field}
+                            />
+                          )}
+                        </FormControl>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
+                </div>
+              )
+            })}
+            <Button
+              type='button'
+              variant='outline'
+              onClick={() =>
+                append({ id: nanoid(), title: '', type: 'link', content: '' })
+              }
+            >
+              {t('Add navigation tab')}
+            </Button>
+          </section>
         </SettingsForm>
       </Form>
     </SettingsSection>

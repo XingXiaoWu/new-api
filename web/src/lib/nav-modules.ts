@@ -18,9 +18,44 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { QueryClient } from '@tanstack/react-query'
 
+import { isHttpUrl } from '@/lib/content-format'
 import { readCachedStatus, statusQueryOptions } from '@/lib/status-query'
 
 export type ModuleAccess = { enabled: boolean; requireAuth: boolean }
+export type CustomTopNavTab = {
+  id: string
+  title: string
+  type: 'link' | 'html' | 'iframe'
+  content: string
+}
+
+export function isCustomNavUrl(value: string): boolean {
+  return /^https?:\/\//i.test(value) && isHttpUrl(value)
+}
+
+export function parseCustomTopNavTabs(raw: unknown): CustomTopNavTab[] {
+  if (!Array.isArray(raw)) return []
+
+  const tabs = new Map<string, CustomTopNavTab>()
+  for (const value of raw) {
+    if (!value || typeof value !== 'object') continue
+    const { id, title, type, content } = value as Record<string, unknown>
+    if (
+      typeof id !== 'string' ||
+      !/^[a-zA-Z0-9_-]+$/.test(id) ||
+      typeof title !== 'string' ||
+      !title.trim() ||
+      typeof content !== 'string' ||
+      !content.trim() ||
+      (type !== 'link' && type !== 'html' && type !== 'iframe') ||
+      (type !== 'html' && !isCustomNavUrl(content.trim()))
+    ) {
+      continue
+    }
+    if (!tabs.has(id)) tabs.set(id, { id, title: title.trim(), type, content })
+  }
+  return [...tabs.values()]
+}
 
 export type HeaderNavModule = 'rankings' | 'pricing'
 
@@ -31,7 +66,8 @@ export type HeaderNavModules = {
   rankings: ModuleAccess
   docs: boolean
   about: boolean
-  [key: string]: boolean | ModuleAccess
+  customTabs: CustomTopNavTab[]
+  [key: string]: boolean | ModuleAccess | CustomTopNavTab[]
 }
 
 const DEFAULT_HEADER_NAV_MODULES: HeaderNavModules = {
@@ -41,6 +77,7 @@ const DEFAULT_HEADER_NAV_MODULES: HeaderNavModules = {
   rankings: { enabled: true, requireAuth: false },
   docs: true,
   about: true,
+  customTabs: [],
 }
 
 const DEFAULTS: Record<HeaderNavModule, ModuleAccess> = {
@@ -53,6 +90,7 @@ function cloneHeaderNavDefaults(): HeaderNavModules {
     ...DEFAULT_HEADER_NAV_MODULES,
     pricing: { ...DEFAULT_HEADER_NAV_MODULES.pricing },
     rankings: { ...DEFAULT_HEADER_NAV_MODULES.rankings },
+    customTabs: [],
   }
 }
 
@@ -118,6 +156,10 @@ export function parseHeaderNavModules(raw: unknown): HeaderNavModules {
     }
     if (key === 'rankings') {
       result.rankings = parseAccess(value, result.rankings)
+      return
+    }
+    if (key === 'customTabs') {
+      result.customTabs = parseCustomTopNavTabs(value)
       return
     }
 

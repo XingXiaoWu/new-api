@@ -19,17 +19,12 @@ For commercial licensing, please contact support@quantumnous.com
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import type { TopNavLink } from '@/components/layout/types'
 import { useStatus } from '@/hooks/use-status'
 import { parseHeaderNavModulesFromStatus } from '@/lib/nav-modules'
 import { useAuthStore } from '@/stores/auth-store'
 
-export type TopNavLink = {
-  title: string
-  href: string
-  disabled?: boolean
-  requiresAuth?: boolean
-  external?: boolean
-}
+export type { TopNavLink } from '@/components/layout/types'
 
 /**
  * Generate top navigation links based on HeaderNavModules configuration from backend /api/status
@@ -98,6 +93,15 @@ export function useTopNavLinks(): TopNavLink[] {
   // About
   if (modules?.about !== false) {
     links.push({ title: t('About'), href: '/about' })
+  }
+
+  for (const tab of modules.customTabs) {
+    links.push({
+      id: tab.id,
+      title: tab.title,
+      href: tab.type === 'link' ? tab.content.trim() : `/custom-nav/${tab.id}`,
+      external: tab.type === 'link',
+    })
   }
 
   return links
