@@ -66,7 +66,7 @@ function CustomTopNavPage() {
           referrerPolicy='no-referrer'
         />
       ) : (
-        <RichContent mode='html' content={tab.content} />
+        <RichContent mode='html' htmlVariant='isolated' content={tab.content} />
       )}
     </PublicLayout>
   )
