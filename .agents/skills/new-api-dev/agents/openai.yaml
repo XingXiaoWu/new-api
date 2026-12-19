@@ -1,0 +1,4 @@
+interface:
+  display_name: "New API 开发规范"
+  short_description: "按仓库约定开发和审查 New API 网关、渠道、计费与控制台功能"
+  default_prompt: "使用 $new-api-dev，根据本次需求定位受影响的模块，遵循仓库规范完成改动并报告验证结果。"
