@@ -243,6 +243,7 @@ export const STATIC_I18N_KEYS = [
   'Per Request',
   'Task billing',
   'All Types',
+  'Billing anomaly',
   'Chat',
   'Response',
   'Anthropic',

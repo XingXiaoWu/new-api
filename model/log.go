@@ -477,6 +477,13 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 	}
 }
 
+// LogFilterBillingAnomaly is a search option, never a stored log type.
+const LogFilterBillingAnomaly = -1
+
+func filterBillingAnomalies(tx *gorm.DB) *gorm.DB {
+	return tx.Where("logs.completion_tokens = 0 AND logs.quota <> 0")
+}
+
 // LogFilter is the usage-log search shared by the log list and the log export.
 // Username and Channels are administrator filters.
 type LogFilter struct {
@@ -494,7 +501,9 @@ type LogFilter struct {
 
 func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 	var err error
-	if f.Type != LogTypeUnknown {
+	if f.Type == LogFilterBillingAnomaly {
+		tx = filterBillingAnomalies(tx).Where("logs.type = ?", LogTypeConsume)
+	} else if f.Type != LogTypeUnknown {
 		tx = tx.Where("logs.type = ?", f.Type)
 	}
 	if tx, err = applyExplicitLogTextFilter(tx, "logs.model_name", f.ModelName); err != nil {
@@ -729,6 +738,10 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 
 	tx = tx.Where("type = ?", LogTypeConsume)
 	rpmTpmQuery = rpmTpmQuery.Where("type = ?", LogTypeConsume)
+	if logType == LogFilterBillingAnomaly {
+		tx = filterBillingAnomalies(tx)
+		rpmTpmQuery = filterBillingAnomalies(rpmTpmQuery)
+	}
 
 	// 只统计最近60秒的rpm和tpm
 	rpmTpmQuery = rpmTpmQuery.Where("created_at >= ?", time.Now().Add(-60*time.Second).Unix())

@@ -36,6 +36,7 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { CommonLogsFilterBar } from '../common-logs-filter-bar'
 import { UsageLogsProvider } from '../usage-logs-provider'
@@ -53,13 +54,15 @@ function FilterFixture() {
   )
 }
 
-async function renderFilter() {
-  vi.spyOn(api, 'get').mockImplementation(async (url) => ({
-    data: {
-      success: true,
-      data: url === '/api/user/self/groups' ? {} : { quota: 0, rpm: 0, tpm: 0 },
-    },
-  }))
+async function renderFilter(role = 1) {
+  useAuthStore.getState().auth.setUser({ id: 1, username: 'viewer', role })
+  vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url.includes('/stat?')) {
+      return { data: { success: true, data: { quota: 0, rpm: 0, tpm: 0 } } }
+    }
+    const groups = url === '/api/user/self/groups' ? {} : []
+    return { data: { success: true, data: groups } }
+  })
   const root = createRootRoute()
   const auth = createRoute({ getParentRoute: () => root, id: '_authenticated' })
   const logs = createRoute({
@@ -87,6 +90,28 @@ async function renderFilter() {
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
+  useAuthStore.getState().auth.setUser(null)
+})
+
+it('applies the billing anomaly filter to administrator searches and statistics', async () => {
+  const router = await renderFilter(10)
+  await userEvent.click(screen.getByRole('combobox', { name: 'Type' }))
+  await userEvent.click(screen.getByRole('option', { name: 'Billing anomaly' }))
+  await userEvent.click(screen.getByRole('button', { name: 'Search' }))
+  await waitFor(() =>
+    expect(api.get).toHaveBeenCalledWith(
+      expect.stringMatching(/\/api\/log\/stat\?(?:.*&)?type=-1(?:&|$)/)
+    )
+  )
+  expect(router.state.location.search).toMatchObject({ type: ['-1'], page: 1 })
+})
+
+it('hides billing anomalies in personal logs', async () => {
+  await renderFilter()
+  await userEvent.click(screen.getByRole('combobox', { name: 'Type' }))
+  expect(
+    screen.queryByRole('option', { name: 'Billing anomaly' })
+  ).not.toBeInTheDocument()
 })
 
 it('marks only retired log types as deprecated while keeping historical filters selectable', async () => {

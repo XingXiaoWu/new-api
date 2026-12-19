@@ -15,10 +15,18 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func logTypeFromQuery(c *gin.Context, admin bool) int {
+	logType, _ := strconv.Atoi(c.Query("type"))
+	if !admin && logType == model.LogFilterBillingAnomaly {
+		return model.LogTypeUnknown
+	}
+	return logType
+}
+
 // logFilterFromQuery reads the log search shared by the log list and the log
 // export. Username and channel are read only for administrators.
 func logFilterFromQuery(c *gin.Context, admin bool) model.LogFilter {
-	logType, _ := strconv.Atoi(c.Query("type"))
+	logType := logTypeFromQuery(c, admin)
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
 	filter := model.LogFilter{
@@ -218,7 +226,7 @@ func GetLogByKey(c *gin.Context) {
 }
 
 func GetLogsStat(c *gin.Context) {
-	logType, _ := strconv.Atoi(c.Query("type"))
+	logType := logTypeFromQuery(c, true)
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
 	tokenName := c.Query("token_name")
@@ -246,7 +254,7 @@ func GetLogsStat(c *gin.Context) {
 
 func GetLogsSelfStat(c *gin.Context) {
 	username := c.GetString("username")
-	logType, _ := strconv.Atoi(c.Query("type"))
+	logType := logTypeFromQuery(c, false)
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
 	if c.GetInt("role") < common.RoleAdminUser {

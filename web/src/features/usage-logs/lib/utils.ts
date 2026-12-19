@@ -28,6 +28,7 @@ import {
   getUserTaskLogs,
 } from '../api'
 import {
+  BILLING_ANOMALY_FILTER,
   LOG_TYPES,
   DISPLAYABLE_LOG_TYPES,
   TIMING_LOG_TYPES,
@@ -166,6 +167,7 @@ export function buildApiParams(config: {
   // Helper to process type parameter (single value from array)
   const processType = (value: unknown): number | undefined => {
     const parseType = (raw: unknown): number | undefined => {
+      if (!isAdmin && String(raw) === BILLING_ANOMALY_FILTER) return undefined
       const type = Number(raw)
       return Number.isFinite(type) ? type : undefined
     }
