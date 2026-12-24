@@ -19,17 +19,30 @@ For commercial licensing, please contact support@quantumnous.com
 
 import { resolveModelProvider } from '@/lib/model-provider'
 
+import type { UpstreamModelGroups } from '../types'
+
 export function getModelCategory(modelName: string): string {
   return resolveModelProvider(modelName)?.name ?? 'Other'
 }
 
+export function getUpstreamModelGroup(
+  groups: UpstreamModelGroups | undefined,
+  model: string
+) {
+  return groups && Object.hasOwn(groups, model) ? groups[model] : undefined
+}
+
 export function categorizeModels(
-  models: readonly string[]
+  models: readonly string[],
+  groups?: UpstreamModelGroups
 ): Record<string, string[]> {
   const categories: Record<string, string[]> = {}
 
   for (const model of models) {
-    const category = getModelCategory(model)
+    const group = getUpstreamModelGroup(groups, model)
+    const category = group?.name
+      ? `upstream:${group.id ?? group.name}`
+      : getModelCategory(model)
     categories[category] ??= []
     categories[category].push(model)
   }

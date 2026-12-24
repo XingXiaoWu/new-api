@@ -2170,8 +2170,14 @@ func TestRouteTaskPluginEndpointUsesSelectedChannel(t *testing.T) {
 						decoderRejects, syncOnly bool
 						originPin, retry         bool
 						legacy, mapped, shared   bool
+						discovered               bool
 						wantStatus               int
 					}{
+						{name: "discovered image ID", discovered: true, model: "account-image-42", pluginOnly: true, wantPlugin: true},
+						{name: "discovered video ID", discovered: true, model: "account-video-43", path: "/v1/videos", pluginOnly: true, wantPlugin: true},
+						{name: "discovered ID on ordinary channel", discovered: true, model: "account-image-42", decoderRejects: true, ordinaryPriority: 20},
+						{name: "discovered ID bound elsewhere", discovered: true, model: "account-image-42", decoderRejects: true, unrelated: true, pluginPriority: 20},
+						{name: "discovered ID in another group", discovered: true, model: "account-image-42", decoderRejects: true, wrongGroup: true, pluginPriority: 20},
 						{name: "ordinary images bypass plugin decoder", decoderRejects: true},
 						{name: "ordinary images win by priority", ordinaryPriority: 20},
 						{name: "plugin images win by priority", pluginPriority: 20, wantPlugin: true},
@@ -2220,6 +2226,9 @@ func TestRouteTaskPluginEndpointUsesSelectedChannel(t *testing.T) {
 								decode = `return {model: ctx.model, originTaskIds: ["task-route-origin"], requestBody: {normalized: true}};`
 							}
 							source := taskProtocolPluginSource(key, "1.0.0", `["channel-route-model"]`, path, decode)
+							if tc.discovered {
+								source = strings.Replace(source, `models: ["channel-route-model"],`, `relay: [{incoming_path:"/v1/models", upstream_path:"/v1/models"}],`, 1)
+							}
 							if tc.syncOnly {
 								source = taskResponsesPluginSource(key, 0, `["channel-route-model"]`, `["sync"]`, `renderFinal: function() { return {}; },`, decode)
 							}
@@ -2313,7 +2322,7 @@ func TestRouteTaskPluginEndpointUsesSelectedChannel(t *testing.T) {
 								_, pinned := c.Get(jsplugin.ContextKeyPinnedEndpoint)
 								assert.Equal(t, tc.wantPlugin, pinned)
 								_, relayEndpoint := c.Get(jsplugin.ContextKeyRelayEndpoint)
-								assert.Equal(t, !tc.wantPlugin, relayEndpoint)
+								assert.Equal(t, !tc.wantPlugin && !tc.discovered, relayEndpoint)
 								expected := ordinary
 								if tc.wantPlugin {
 									expected = plugin

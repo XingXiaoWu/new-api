@@ -363,17 +363,21 @@ func FetchUpstreamModels(c *gin.Context) {
 		return
 	}
 
-	ids, err := fetchChannelUpstreamModelIDs(channel)
+	respondChannelModels(c, channel)
+}
+
+func respondChannelModels(c *gin.Context, channel *model.Channel) {
+	groups := make(map[string]upstreamModelGroup)
+	ids, err := fetchChannelUpstreamModels(channel, groups)
 	if err != nil {
 		common.ApiErrorT(c, "Failed to fetch models: {{error}}", map[string]any{"error": err.Error()})
 		return
 	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data":    ids,
-	})
+	result := gin.H{"success": true, "message": "", "data": ids}
+	if len(groups) > 0 {
+		result["model_groups"] = groups
+	}
+	c.JSON(http.StatusOK, result)
 }
 
 func FixChannelsAbilities(c *gin.Context) {
@@ -1736,16 +1740,7 @@ func FetchModels(c *gin.Context) {
 		}
 	}
 
-	models, err := fetchChannelUpstreamModelIDs(channel)
-	if err != nil {
-		common.ApiErrorT(c, "Failed to fetch models: {{error}}", map[string]any{"error": err.Error()})
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data":    models,
-	})
+	respondChannelModels(c, channel)
 }
 
 func BatchSetChannelTag(c *gin.Context) {

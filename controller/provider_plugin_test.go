@@ -426,7 +426,7 @@ func TestFetchModelsOfAProviderChannel(t *testing.T) {
 		switch r.URL.Path {
 		case "/models":
 			assert.Equal(t, "key sk-static", r.Header.Get("X-Vendor-Key"))
-			_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"route-a"},{"id":"route-b"}]}`)
+			_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"route-a","metadata":{"group_id":"series-id","group_name":" Muse ","variant_name":"Fast","unrelated":1}},{"id":"route-b"}]}`)
 		case "/oauth/token":
 			_, _ = io.WriteString(w, `{"token":"fresh"}`)
 		case "/credential-models":
@@ -498,7 +498,7 @@ func TestFetchModelsOfAProviderChannel(t *testing.T) {
 		response, raw := callChannelAPI(t, FetchModels, http.MethodPost, "/api/channel/fetch_models",
 			fmt.Sprintf(`{"type":%d,"task_plugin_key":"fetch-route","key":"sk-static\nsk-other","base_url":%q}`, constant.ChannelTypeTaskPlugin, upstream.URL))
 		require.True(t, response.Success, raw)
-		assert.JSONEq(t, `["route-a","route-b"]`, string(response.Data), raw)
+		assert.JSONEq(t, `{"success":true,"message":"","data":["route-a","route-b"],"model_groups":{"route-a":{"id":"series-id","name":"Muse","variant_name":"Fast"}}}`, raw)
 	})
 	expiring := func(t *testing.T, plugin string) string {
 		line, err := jsplugin.Credential{Plugin: plugin, Data: json.RawMessage(`{"token":"stale"}`), Headers: map[string]string{"Authorization": "Bearer stale"},

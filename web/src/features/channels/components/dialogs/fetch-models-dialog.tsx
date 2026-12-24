@@ -32,6 +32,7 @@ import {
   normalizeModelName,
   parseModelsString,
 } from '../../lib'
+import type { UpstreamModelGroups } from '../../types'
 import { useChannels } from '../channels-provider'
 import { UpstreamModelSelection } from '../upstream-model-selection'
 
@@ -76,6 +77,7 @@ export function FetchModelsDialog({
   const queryClient = useQueryClient()
   const [isFetching, setIsFetching] = useState(false)
   const [isSaving, setIsSaving] = useState(false)
+  const [modelGroups, setModelGroups] = useState<UpstreamModelGroups>()
   const [fetchedModels, setFetchedModels] = useState<string[]>([])
   const [candidateModels, setCandidateModels] = useState<string[]>([])
   const [selectedModels, setSelectedModels] = useState<string[]>([])
@@ -109,6 +111,7 @@ export function FetchModelsDialog({
     if (!activeChannel && !customFetcher) return
 
     setIsFetching(true)
+    setModelGroups(undefined)
     try {
       if (customFetcher) {
         const list = await customFetcher()
@@ -121,6 +124,7 @@ export function FetchModelsDialog({
         if (response.success) {
           const list = Array.isArray(response.data) ? response.data : []
           setFetchedModels(list)
+          setModelGroups(response.model_groups)
           setCandidateModels(existingModels)
           setSelectedModels(existingModels)
           toast.success(t('Fetched {{count}} models', { count: list.length }))
@@ -225,6 +229,7 @@ export function FetchModelsDialog({
     dialogBody = (
       <UpstreamModelSelection
         models={fetchedModels}
+        modelGroups={modelGroups}
         selected={selectedModels}
         onChange={setSelectedModels}
         existingModels={existingModels}

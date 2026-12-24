@@ -275,3 +275,32 @@ test('long model names remain fully labeled and selectable in a container-respon
   await user.click(checkbox)
   expect(onChange).toHaveBeenCalledWith([model])
 })
+
+test('upstream groups select and redirect only original model IDs', async () => {
+  const user = userEvent.setup()
+  const select = vi.fn()
+  const redirect = vi.fn()
+  render(
+    <UpstreamModelSelection
+      models={['id-a', 'id-b', 'id-c']}
+      modelGroups={{
+        'id-a': { id: 'muse', name: 'Muse', variant_name: 'Fast' },
+        'id-b': { id: 'muse', name: 'Muse', variant_name: 'Standard' },
+      }}
+      selected={[]}
+      existingModels={[]}
+      onChange={select}
+      onRedirectModel={redirect}
+    />
+  )
+  expect(screen.getByText('Fast')).toBeVisible()
+  expect(screen.getByRole('checkbox', { name: 'id-c' })).toBeVisible()
+  await user.click(
+    screen.getByRole('checkbox', { name: 'Select all models in Muse' })
+  )
+  expect(select).toHaveBeenCalledWith(['id-a', 'id-b'])
+  await user.type(screen.getByRole('textbox'), 'fast')
+  expect(screen.queryByText('id-b')).not.toBeInTheDocument()
+  await user.click(screen.getByRole('button', { name: 'Redirect id-a' }))
+  expect(redirect).toHaveBeenCalledWith('id-a')
+})

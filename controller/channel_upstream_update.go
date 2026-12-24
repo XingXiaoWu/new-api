@@ -265,7 +265,13 @@ func getUpstreamModelUpdateMinCheckIntervalSeconds() int64 {
 	return interval
 }
 
-func parseOpenAIModelIDs(body []byte) ([]string, error) {
+type upstreamModelGroup struct {
+	ID          string `json:"id,omitempty"`
+	Name        string `json:"name"`
+	VariantName string `json:"variant_name,omitempty"`
+}
+
+func parseOpenAIModelIDs(body []byte, groups map[string]upstreamModelGroup) ([]string, error) {
 	var result struct {
 		Data *[]OpenAIModel `json:"data"`
 	}
@@ -276,7 +282,16 @@ func parseOpenAIModelIDs(body []byte) ([]string, error) {
 		return nil, fmt.Errorf("invalid OpenAI Models response: data is required")
 	}
 	ids := normalizeModelNames(lo.Map(*result.Data, func(item OpenAIModel, _ int) string {
-		return item.ID
+		id := strings.TrimSpace(item.ID)
+		if groups != nil && id != "" {
+			name, _ := item.Metadata["group_name"].(string)
+			if name = strings.TrimSpace(name); name != "" {
+				groupID, _ := item.Metadata["group_id"].(string)
+				variant, _ := item.Metadata["variant_name"].(string)
+				groups[id] = upstreamModelGroup{ID: strings.TrimSpace(groupID), Name: name, VariantName: strings.TrimSpace(variant)}
+			}
+		}
+		return id
 	}))
 	if len(ids) == 0 {
 		return nil, fmt.Errorf("OpenAI Models response contains no valid model IDs")
@@ -375,13 +390,17 @@ func sendFetchModelsRequest(method string, requestURL string, channel *model.Cha
 }
 
 func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
+	return fetchChannelUpstreamModels(channel, nil)
+}
+
+func fetchChannelUpstreamModels(channel *model.Channel, groups map[string]upstreamModelGroup) ([]string, error) {
 	if channel.Type == constant.ChannelTypeTaskPlugin {
 		plugin, ok := jsplugin.DefaultRegistry.Get(channel.GetSetting().TaskPluginKey)
 		if !ok {
 			return nil, fmt.Errorf("task plugin %q is not registered", channel.GetSetting().TaskPluginKey)
 		}
 		if _, ok := plugin.Meta.ModelListRoute(); ok {
-			return fetchProviderPluginUpstreamModelIDs(channel, plugin)
+			return fetchProviderPluginUpstreamModelIDs(channel, plugin, groups)
 		}
 		return normalizeModelNames(plugin.Meta.Models), nil
 	}
@@ -512,7 +531,7 @@ func fetchAdvancedCustomUpstreamModelIDs(channel *model.Channel, baseURL string)
 	if err != nil {
 		return nil, sanitizeFetchModelsError(err, key)
 	}
-	return parseOpenAIModelIDs(body)
+	return parseOpenAIModelIDs(body, nil)
 }
 
 // fetchProviderPluginUpstreamModelIDs lists the models of a channel through
@@ -520,7 +539,7 @@ func fetchAdvancedCustomUpstreamModelIDs(channel *model.Channel, baseURL string)
 // route with the plugin converter answers in the vendor's format and
 // convertResponse turns the reply into an OpenAI model list, chaining more
 // pages when the vendor pages it.
-func fetchProviderPluginUpstreamModelIDs(channel *model.Channel, plugin *jsplugin.LoadedPlugin) ([]string, error) {
+func fetchProviderPluginUpstreamModelIDs(channel *model.Channel, plugin *jsplugin.LoadedPlugin, groups map[string]upstreamModelGroup) ([]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	key, err := service.PluginModelListKey(ctx, channel, plugin)
@@ -555,7 +574,7 @@ func fetchProviderPluginUpstreamModelIDs(channel *model.Channel, plugin *jsplugi
 	if err != nil {
 		return nil, sanitizeFetchModelsError(err, key)
 	}
-	return parseOpenAIModelIDs(body)
+	return parseOpenAIModelIDs(body, groups)
 }
 
 // pluginKeyIndex is the index of the key line key among the channel's keys,

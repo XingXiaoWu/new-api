@@ -59,7 +59,7 @@ func TestParseOpenAIModelIDsStrictResponseContract(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			models, err := parseOpenAIModelIDs([]byte(test.body))
+			models, err := parseOpenAIModelIDs([]byte(test.body), nil)
 			if test.wantError != "" {
 				require.ErrorContains(t, err, test.wantError)
 				require.Nil(t, models)

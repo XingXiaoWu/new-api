@@ -49,6 +49,7 @@ import {
   type ModelMappingPair,
   type ModelMappingRule,
 } from '../lib'
+import type { UpstreamModelGroups } from '../types'
 import { UpstreamModelSelection } from './upstream-model-selection'
 
 /** Where the selectable names come from. */
@@ -64,6 +65,7 @@ type ModelMappingBatchDialogProps = {
   open: boolean
   onOpenChange: (open: boolean) => void
   upstreamModels?: string[]
+  modelGroups?: UpstreamModelGroups
   channelModels: string[]
   initialSource?: ModelMappingBatchSource
   onApply: (result: ModelMappingBatchResult) => void
@@ -255,6 +257,7 @@ export function ModelMappingBatchDialog(props: ModelMappingBatchDialogProps) {
           <UpstreamModelSelection
             key={source}
             models={candidates}
+            modelGroups={source === 'upstream' ? props.modelGroups : undefined}
             selected={selected}
             existingModels={candidates}
             onChange={setSelected}

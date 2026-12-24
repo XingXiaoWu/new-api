@@ -118,6 +118,7 @@ type RoutingGeneration struct {
 	byChannelType        map[int][]*LoadedPlugin
 	routeIndex           map[string][]RouteBinding
 	protocolIndex        map[string][]ProtocolBinding
+	channelProtocols     map[string][]ProtocolBinding
 	plugins              []*LoadedPlugin
 	routes               []RouteBinding
 	runtime              http.Handler
@@ -241,6 +242,12 @@ func (g *RoutingGeneration) LookupEndpointCandidates(method, path, model string)
 	}
 	bindings := g.protocolIndex[endpointIndexKey(normalizedMethod, path, model)]
 	return append([]ProtocolBinding(nil), bindings...)
+}
+
+// ChannelProtocolCandidates are not global model claims. Only the selected
+// channel's own driver can decode a model discovered from its catalog.
+func (g *RoutingGeneration) ChannelProtocolCandidates(method, path string) []ProtocolBinding {
+	return slices.Clone(g.channelProtocols[endpointIndexKey(method, path, "")])
 }
 
 func (g *RoutingGeneration) Plugins() []*LoadedPlugin {
@@ -516,6 +523,7 @@ func buildRoutingGenerationFromPlugins(effective map[string]*LoadedPlugin, numbe
 		byChannelType:        make(map[int][]*LoadedPlugin),
 		routeIndex:           make(map[string][]RouteBinding),
 		protocolIndex:        make(map[string][]ProtocolBinding),
+		channelProtocols:     make(map[string][]ProtocolBinding),
 		plugins:              make([]*LoadedPlugin, 0, len(effective)),
 	}
 	for _, key := range keys {
@@ -576,6 +584,11 @@ func buildRoutingGenerationFromPlugins(effective map[string]*LoadedPlugin, numbe
 					continue
 				}
 				for _, method := range operation.Methods {
+					if len(boundModels) == 0 && plugin.Meta.HasTaskPart() {
+						key := endpointIndexKey(method, operation.Path, "")
+						generation.channelProtocols[key] = append(generation.channelProtocols[key], ProtocolBinding{Plugin: plugin, Protocol: claim.Name, Operation: operation})
+						continue
+					}
 					for _, model := range boundModels {
 						indexKey := endpointIndexKey(method, operation.Path, model)
 						bindings := generation.protocolIndex[indexKey]

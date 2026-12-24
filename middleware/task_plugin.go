@@ -37,9 +37,10 @@ const contextKeyTaskPluginEndpointModel = "task_plugin_endpoint_model_request"
 const contextKeyTaskPluginEndpointSelection = "task_plugin_endpoint_channel_selection"
 
 type taskPluginEndpointSelection struct {
-	Generation *pluginruntime.RoutingGeneration
-	Channel    *model.Channel
-	Model      string
+	Generation     *pluginruntime.RoutingGeneration
+	Channel        *model.Channel
+	Model          string
+	ChannelBinding *pluginruntime.ProtocolBinding
 }
 
 var errTaskPluginUnsupportedMediaType = errors.New("unsupported task plugin media type")
@@ -524,13 +525,20 @@ func RouteTaskPluginEndpoint() gin.HandlerFunc {
 			return
 		}
 		endpoint, found := lookupTaskPluginEndpoint(generation, c.Request.Method, c.Request.URL.Path, request.Model)
-		if !found {
+		discovered := generation.ChannelProtocolCandidates(c.Request.Method, c.Request.URL.Path)
+		if len(discovered) > 0 && !model.HasTaskChannelModel(generation, request.Model) {
+			discovered = nil
+		}
+		if !found && len(discovered) == 0 {
 			c.Set(contextKeyTaskPluginEndpointModel, *request)
 			c.Next()
 			return
 		}
 
 		filter := dto.ChannelFilter{Kind: dto.FilterTaskPluginEndpoint, RequestPath: c.Request.URL.Path}
+		for _, candidate := range discovered {
+			filter.TaskPluginKeys = append(filter.TaskPluginKeys, candidate.Plugin.Meta.Key)
+		}
 		for _, candidate := range endpoint.Candidates {
 			filter.TaskPluginKeys = append(filter.TaskPluginKeys, candidate.Plugin.Meta.Key)
 			filter.TaskPluginChannelTypes = append(filter.TaskPluginChannelTypes, candidate.Plugin.Meta.ChannelTypes...)
@@ -544,13 +552,28 @@ func RouteTaskPluginEndpoint() gin.HandlerFunc {
 			Ctx: c, ModelName: request.Model, TokenGroup: group,
 			RequestPath: c.Request.URL.Path, Retry: common.GetPointer(0),
 		})
-		c.Set(contextKeyTaskPluginEndpointSelection, taskPluginEndpointSelection{
-			Generation: generation, Channel: channel, Model: request.Model,
-		})
-		if selectErr != nil {
+		selection := taskPluginEndpointSelection{Generation: generation, Channel: channel, Model: request.Model}
+		if selectErr == nil && len(discovered) > 0 && channel != nil && channel.Type == constant.ChannelTypeTaskPlugin && slices.Contains(channel.GetModels(), request.Model) {
+			key := channel.GetSetting().TaskPluginKey
+			for _, candidate := range discovered {
+				if candidate.Plugin.Meta.Key == key {
+					candidate.Model = request.Model
+					selection.ChannelBinding = &candidate
+					break
+				}
+			}
+		}
+		c.Set(contextKeyTaskPluginEndpointSelection, selection)
+		if selectErr != nil || selection.ChannelBinding != nil {
 			// Keep the existing plugin diagnostics and canonical-model lookup
 			// when selection cannot resolve the client's original spelling.
 			pinEndpoint(c)
+			return
+		}
+		if !found {
+			constraints.Filters[filterIndex].TaskPluginRelayOnly = true
+			c.Set(contextKeyTaskPluginEndpointModel, *request)
+			c.Next()
 			return
 		}
 		filter.Kind = dto.FilterTaskPluginIdentity
@@ -593,9 +616,11 @@ func lookupTaskPluginEndpoint(generation *pluginruntime.RoutingGeneration, metho
 func PinTaskPluginEndpoint() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		generation := pluginruntime.DefaultRegistry.Generation()
+		var channelBinding *pluginruntime.ProtocolBinding
 		if value, exists := c.Get(contextKeyTaskPluginEndpointSelection); exists {
 			if selected, ok := value.(taskPluginEndpointSelection); ok {
 				generation = selected.Generation
+				channelBinding = selected.ChannelBinding
 			}
 		}
 		if generation == nil {
@@ -619,6 +644,10 @@ func PinTaskPluginEndpoint() gin.HandlerFunc {
 			return
 		}
 		pinnedEndpoint, found := lookupTaskPluginEndpoint(generation, c.Request.Method, c.Request.URL.Path, claimedModel)
+		if channelBinding != nil && channelBinding.Model == claimedModel {
+			pinnedEndpoint = pluginruntime.PinnedEndpoint{Generation: generation, Model: claimedModel, Candidates: []pluginruntime.ProtocolBinding{*channelBinding}}
+			found = true
+		}
 		if !found {
 			c.Set(contextKeyTaskPluginEndpointModel, *modelRequest)
 			c.Next()
@@ -881,7 +910,7 @@ func PrepareTaskPluginEndpoint() gin.HandlerFunc {
 			} else if model, _ := result["model"].(string); strings.TrimSpace(model) == "" {
 				reason = "invalid_model"
 				detail = "decoded request is missing a model"
-			} else if model != pinned.Model || (pinned.MappedModel == "" && !slices.Contains(candidate.Plugin.Meta.Models, model)) {
+			} else if model != pinned.Model || (pinned.MappedModel == "" && candidate.Model != model && !slices.Contains(candidate.Plugin.Meta.Models, model)) {
 				reason = "resolved_model_not_owned"
 				detail = fmt.Sprintf("model %q is not served by this plugin", model)
 			}

@@ -40,15 +40,23 @@ import {
 import {
   categorizeModels,
   categorizeModelsWithRedirect,
+  getUpstreamModelGroup,
   normalizeModelName,
 } from '../lib'
+import type { UpstreamModelGroups } from '../types'
 
-function sortedModelCategories(models: string[]): [string, string[]][] {
-  return Object.entries(categorizeModels(models)).sort(([a], [b]) => {
-    if (a === 'Other') return 1
-    if (b === 'Other') return -1
-    return a.localeCompare(b, undefined, { sensitivity: 'base' })
-  })
+function sortedModelCategories(models: string[], groups?: UpstreamModelGroups) {
+  return Object.entries(categorizeModels(models, groups))
+    .map(([key, items]) => ({
+      key,
+      name: getUpstreamModelGroup(groups, items[0])?.name ?? key,
+      models: items,
+    }))
+    .sort(({ name: a }, { name: b }) => {
+      if (a === 'Other') return 1
+      if (b === 'Other') return -1
+      return a.localeCompare(b, undefined, { sensitivity: 'base' })
+    })
 }
 
 type ModelCategoryProps = {
@@ -59,6 +67,7 @@ type ModelCategoryProps = {
   onChange: (models: string[]) => void
   onRedirectModel?: (model: string) => void
   aliases?: Record<string, string>
+  modelGroups?: UpstreamModelGroups
 }
 
 function ModelCategory(props: ModelCategoryProps) {
@@ -130,6 +139,15 @@ function ModelCategory(props: ModelCategoryProps) {
               >
                 {model}
               </Label>
+              {props.modelGroups?.[model]?.variant_name && (
+                <Badge
+                  variant='secondary'
+                  title={props.modelGroups[model].variant_name}
+                  className='max-w-40 shrink-0 truncate font-normal'
+                >
+                  {props.modelGroups[model].variant_name}
+                </Badge>
+              )}
               {props.aliases?.[model] && (
                 <Badge
                   variant='outline'
@@ -192,6 +210,7 @@ type UpstreamModelSelectionProps = {
   onRedirectModel?: (model: string) => void
   /** Upstream model name to the request name it is published under. */
   aliases?: Record<string, string>
+  modelGroups?: UpstreamModelGroups
 }
 
 export function UpstreamModelSelection(props: UpstreamModelSelectionProps) {
@@ -216,9 +235,14 @@ export function UpstreamModelSelection(props: UpstreamModelSelectionProps) {
       (props.redirectSourceModels ?? []).map(normalizeModelName)
     )
     const keyword = search.toLowerCase().trim()
-    const filtered = models.filter((model) =>
-      model.toLowerCase().includes(keyword)
-    )
+    const filtered = models.filter((model) => {
+      const group = getUpstreamModelGroup(props.modelGroups, model)
+      return (
+        model.toLowerCase().includes(keyword) ||
+        group?.name.toLowerCase().includes(keyword) ||
+        group?.variant_name?.toLowerCase().includes(keyword)
+      )
+    })
     const existing = filtered.filter((model) =>
       classification.classificationSet.has(model)
     )
@@ -243,6 +267,7 @@ export function UpstreamModelSelection(props: UpstreamModelSelectionProps) {
   }, [
     props.existingModels,
     props.models,
+    props.modelGroups,
     props.redirectModels,
     props.redirectSourceModels,
     candidateModels,
@@ -272,6 +297,23 @@ export function UpstreamModelSelection(props: UpstreamModelSelectionProps) {
   if (counts.existing) fallbackTab = 'existing'
   else if (counts.removed) fallbackTab = 'removed'
   const activeTab = counts[tabState.tab] > 0 ? tabState.tab : fallbackTab
+
+  const renderCategories = (items: string[]) =>
+    sortedModelCategories(items, props.modelGroups).map(
+      ({ key, name, models }) => (
+        <ModelCategory
+          key={key}
+          name={name}
+          models={models}
+          modelGroups={props.modelGroups}
+          selected={props.selected}
+          redirectOnly={categorized.redirectOnly}
+          onChange={props.onChange}
+          onRedirectModel={props.onRedirectModel}
+          aliases={props.aliases}
+        />
+      )
+    )
 
   return (
     <div className='space-y-3'>
@@ -341,37 +383,13 @@ export function UpstreamModelSelection(props: UpstreamModelSelectionProps) {
             value='new'
             className='max-h-96 space-y-2 overflow-y-auto'
           >
-            {sortedModelCategories(categorized.added).map(([name, models]) => (
-              <ModelCategory
-                key={name}
-                name={name}
-                models={models}
-                selected={props.selected}
-                redirectOnly={categorized.redirectOnly}
-                onChange={props.onChange}
-                onRedirectModel={props.onRedirectModel}
-                aliases={props.aliases}
-              />
-            ))}
+            {renderCategories(categorized.added)}
           </TabsContent>
           <TabsContent
             value='existing'
             className='max-h-96 space-y-2 overflow-y-auto'
           >
-            {sortedModelCategories(categorized.existing).map(
-              ([name, models]) => (
-                <ModelCategory
-                  key={name}
-                  name={name}
-                  models={models}
-                  selected={props.selected}
-                  redirectOnly={categorized.redirectOnly}
-                  onChange={props.onChange}
-                  onRedirectModel={props.onRedirectModel}
-                  aliases={props.aliases}
-                />
-              )
-            )}
+            {renderCategories(categorized.existing)}
           </TabsContent>
           {categorized.removed.length > 0 && (
             <TabsContent
@@ -397,18 +415,7 @@ export function UpstreamModelSelection(props: UpstreamModelSelectionProps) {
         </Tabs>
       ) : (
         <div className='max-h-96 space-y-2 overflow-y-auto'>
-          {sortedModelCategories(categorized.filtered).map(([name, models]) => (
-            <ModelCategory
-              key={name}
-              name={name}
-              models={models}
-              selected={props.selected}
-              redirectOnly={categorized.redirectOnly}
-              onChange={props.onChange}
-              onRedirectModel={props.onRedirectModel}
-              aliases={props.aliases}
-            />
-          ))}
+          {renderCategories(categorized.filtered)}
           {!categorized.filtered.length && (
             <p className='text-muted-foreground py-3 text-sm'>
               {t('No matching items')}

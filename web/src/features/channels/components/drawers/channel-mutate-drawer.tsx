@@ -3544,6 +3544,7 @@ export function ChannelMutateDrawer({
                     <div className='space-y-3'>
                       <UpstreamModelSelection
                         models={discovery.models}
+                        modelGroups={discovery.modelGroups}
                         selected={currentModelsArray}
                         existingModels={
                           isEditing
@@ -5387,6 +5388,7 @@ export function ChannelMutateDrawer({
         <ModelMappingBatchDialog
           open
           upstreamModels={upstreamModelList}
+          modelGroups={discovery.modelGroups}
           channelModels={currentModelsArray}
           initialSource={batchMapping.source}
           onOpenChange={(nextOpen) => {

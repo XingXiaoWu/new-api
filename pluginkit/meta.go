@@ -1268,7 +1268,11 @@ func normalizeV1Meta(meta *Meta) error {
 			return fmt.Errorf("plugin meta fetchMode must be per_task or batch")
 		}
 		if len(meta.Models) == 0 {
-			return fmt.Errorf("plugin meta models must contain at least one model")
+			// A protocol-only driver may use the IDs saved on its own channel
+			// instead of publishing a global list of account-specific models.
+			if _, lists := meta.ModelListRoute(); !lists || len(meta.Protocols) == 0 || len(meta.Routes) != 0 || len(meta.ChannelTypes) != 0 {
+				return fmt.Errorf("plugin meta models must contain at least one model")
+			}
 		}
 	}
 	seenChannelTypes := make(map[int]struct{}, len(meta.ChannelTypes))

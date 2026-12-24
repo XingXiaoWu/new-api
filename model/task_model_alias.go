@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 )
 
@@ -20,9 +21,10 @@ type TaskAliasTarget struct {
 }
 
 type taskAliasView struct {
-	generation uint64
-	expiresAt  time.Time
-	byFold     map[string]TaskAliasTarget
+	generation    uint64
+	expiresAt     time.Time
+	byFold        map[string]TaskAliasTarget
+	channelModels map[string]struct{}
 }
 
 const taskAliasViewTTL = 60 * time.Second
@@ -31,6 +33,16 @@ var (
 	taskAliasViewPtr   atomic.Pointer[taskAliasView]
 	taskAliasRebuildMu sync.Mutex
 )
+
+// HasTaskChannelModel is a cheap prefilter, not an ownership check. The
+// selected channel must still bind the driver and serve the exact model.
+func HasTaskChannelModel(g *jsplugin.RoutingGeneration, name string) bool {
+	if g == nil || name == "" {
+		return false
+	}
+	_, ok := loadFreshTaskAliasView(g).channelModels[name]
+	return ok
+}
 
 // ResolveTaskModelAlias returns the mapping-derived alias target for name
 // (exact or ASCII-folded). g is the caller's routing generation: a Number
@@ -105,9 +117,10 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 		genNum = generation.Number
 	}
 	view := &taskAliasView{
-		generation: genNum,
-		expiresAt:  time.Now().Add(taskAliasViewTTL),
-		byFold:     make(map[string]TaskAliasTarget),
+		generation:    genNum,
+		expiresAt:     time.Now().Add(taskAliasViewTTL),
+		byFold:        make(map[string]TaskAliasTarget),
+		channelModels: make(map[string]struct{}),
 	}
 	if DB == nil {
 		return view
@@ -125,6 +138,11 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 	drafts := make(map[string]*taskAliasDraft)
 	for i := range channels {
 		channel := &channels[i]
+		if channel.Type == constant.ChannelTypeTaskPlugin {
+			for _, name := range channel.GetModels() {
+				view.channelModels[name] = struct{}{}
+			}
+		}
 		mappingJSON := channel.GetModelMapping()
 		if mappingJSON == "" || mappingJSON == "{}" {
 			continue

@@ -251,7 +251,13 @@ export interface ChannelBalanceResponse {
   raw_response?: string
 }
 
+export type UpstreamModelGroups = Record<
+  string,
+  { id?: string; name: string; variant_name?: string }
+>
+
 export interface FetchModelsResponse {
+  model_groups?: UpstreamModelGroups
   success: boolean
   message?: string
   data?: string[]
