@@ -55,6 +55,7 @@ type TaskAdaptor struct {
 	requestHeaders map[string]string
 	files          []map[string]any
 	assetExpiry    time.Time
+	assetModel     map[string]any
 	// hookRequestBody is hookRequestSource as hooks receive it.
 	hookRequestSource map[string]any
 	hookRequestBody   any
@@ -714,6 +715,12 @@ func (a *TaskAdaptor) FetchTask(baseURL, key string, task *model.Task, proxy str
 	if err != nil {
 		return nil, err
 	}
+	resp, err := a.doFetchDescriptor(baseURL, key, proxy, descriptor)
+	if err != nil || resp.StatusCode != http.StatusNotFound || descriptor.FallbackURL == "" || descriptor.Method != http.MethodGet {
+		return resp, err
+	}
+	resp.Body.Close()
+	descriptor.URL = descriptor.FallbackURL
 	return a.doFetchDescriptor(baseURL, key, proxy, descriptor)
 }
 
@@ -1471,7 +1478,16 @@ func (a *TaskAdaptor) buildSubmit(c *gin.Context, info *relaycommon.RelayInfo) (
 	if info.HasChannelMeta() {
 		fetchContext = pluginruntime.WithFetcher(fetchContext, a.hookFetcher(info.ChannelBaseUrl, info.ChannelSetting.Proxy))
 	}
-	descriptor, err := a.plugin.CallRequestDescriptor(fetchContext, "buildSubmitRequest", a.submitContext(c, info))
+	driver := a.submitContext(c, info)
+	if a.plugin.Meta.Key == "xiaolongbao" && c.ContentType() == "multipart/form-data" {
+		files, err := xiaolongbaoFiles(c)
+		if err != nil {
+			return nil, err
+		}
+		a.files = files
+		driver["files"] = files
+	}
+	descriptor, err := a.plugin.CallRequestDescriptor(fetchContext, "buildSubmitRequest", driver)
 	if err != nil {
 		reason := "hook_failed"
 		var invalid *pluginruntime.ResultError
@@ -1524,6 +1540,11 @@ func (a *TaskAdaptor) buildSubmit(c *gin.Context, info *relaycommon.RelayInfo) (
 	}
 	if descriptor.RewriteModel != "" {
 		info.UpstreamModelName = descriptor.RewriteModel
+	}
+	if a.plugin.Meta.Key == "xiaolongbao" && len(a.files) != 0 {
+		// Reuse the authenticated model lookup without persisting catalog data in task state.
+		a.assetModel, _ = descriptor.UsageData["assetModel"].(map[string]any)
+		delete(descriptor.UsageData, "assetModel")
 	}
 	a.submit = &descriptor
 	method := strings.ToUpper(strings.TrimSpace(descriptor.Method))
@@ -1594,9 +1615,7 @@ func (a *TaskAdaptor) submitContext(c *gin.Context, info *relaycommon.RelayInfo)
 				}
 			}
 			requestHeaders = ClientRequestHeaders(c.Request.Header)
-			if a.submit != nil && a.plugin.Meta.Key == "xiaolongbao" {
-				// Use the original descriptor's file metadata for usage and response
-				// hooks. A later parse failure must not turn uploads into text.
+			if a.plugin.Meta.Key == "xiaolongbao" {
 				files = append(files, a.files...)
 			} else if strings.Contains(c.GetHeader("Content-Type"), "multipart/form-data") {
 				if form, err := common.ParseMultipartFormReusable(c); err == nil {
@@ -1635,6 +1654,9 @@ func (a *TaskAdaptor) submitContext(c *gin.Context, info *relaycommon.RelayInfo)
 		}
 	}
 	ctx["requestBody"] = requestBody
+	if a.submit != nil && a.submit.UsageData != nil {
+		ctx["usageData"] = a.submit.UsageData
+	}
 	ctx["requestHeaders"] = requestHeaders
 	ctx["files"] = files
 	ctx["action"] = info.Action

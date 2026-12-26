@@ -1,7 +1,9 @@
 package jsplugin
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -47,6 +49,80 @@ func xlbFailure(status int, reason string, args ...any) *dto.TaskError {
 	return taskErr
 }
 
+// Scan the replayable multipart stream rather than iterating form.File (a map).
+// The first pass validates every file before any side effect; the second streams
+// the same bytes in wire order only after the host has reserved quota.
+func xiaolongbaoFiles(c *gin.Context) ([]map[string]any, error) {
+	storage, err := common.GetBodyStorage(c)
+	if err != nil {
+		return nil, err
+	}
+	reader, err := storage.NewReader()
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+	_, params, err := mime.ParseMediaType(c.GetHeader("Content-Type"))
+	if err != nil {
+		return nil, err
+	}
+	form := multipart.NewReader(reader, params["boundary"])
+	files := make([]map[string]any, 0)
+	indices := map[string]int{}
+	for {
+		part, err := form.NextPart()
+		if err == io.EOF {
+			return files, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if part.FileName() == "" {
+			continue
+		}
+		if len(files) >= 50 {
+			return nil, errors.New("too many reference files")
+		}
+		data := bufio.NewReader(part)
+		prefix, _ := data.Peek(4096)
+		media, _, err := mime.ParseMediaType(part.Header.Get("Content-Type"))
+		if err != nil || len(part.Header.Values("Content-Type")) != 1 {
+			return nil, errors.New("invalid reference content type")
+		}
+		if media == "application/octet-stream" {
+			media = mimetype.Detect(prefix).String()
+			switch media {
+			case "audio/x-wav":
+				media = "audio/wav"
+			case "audio/x-m4a", "audio/m4a":
+				media = "audio/mp4"
+			case "audio/x-flac":
+				media = "audio/flac"
+			case "application/ogg":
+				media = "audio/ogg"
+			case "video/webm":
+				if strings.HasSuffix(strings.ToLower(part.FileName()), ".weba") {
+					media = "audio/webm"
+				}
+			case "application/octet-stream":
+				if len(prefix) > 2 && prefix[0] == 0xff && prefix[1]&0xf6 == 0xf0 {
+					media = "audio/aac"
+				}
+			}
+		}
+		size, err := io.Copy(io.Discard, io.LimitReader(data, (30<<20)+1))
+		if err != nil {
+			return nil, err
+		}
+		if size == 0 || size > 30<<20 || (strings.HasPrefix(media, "image/") && size > 25<<20) {
+			return nil, errors.New("invalid reference file size")
+		}
+		field := part.FormName()
+		files = append(files, map[string]any{"ref": pluginruntime.FileReference(field, indices[field]), "field": field, "filename": part.FileName(), "mimeType": media, "size": size})
+		indices[field]++
+	}
+}
+
 // PrepareTaskAssets is called only on the reserved submit attempt, not by
 // decoders, usage hooks or polling. The JS runtime never receives file bytes.
 func (a *TaskAdaptor) PrepareTaskAssets(c *gin.Context, info *relaycommon.RelayInfo) (bool, *dto.TaskError) {
@@ -89,16 +165,29 @@ func (a *TaskAdaptor) PrepareTaskAssets(c *gin.Context, info *relaycommon.RelayI
 		return false, xlbFailure(400, "invalid multipart request")
 	}
 	defer form.RemoveAll()
-	files := form.File["assets"]
-	if len(form.File) != 1 || len(files) != len(a.files) || len(files) > 32 ||
-		!slices.Equal(form.Value["asset_count"], []string{strconv.Itoa(len(files))}) || form.Value["asset_ids"] != nil || form.Value["assets"] != nil {
-		return false, xlbFailure(400, "invalid asset count or fields")
+	count := len(a.files)
+	if form.File["assets"] != nil || form.Value["asset_count"] != nil {
+		if len(form.File) != 1 || len(form.File["assets"]) != count || count > 32 || !slices.Equal(form.Value["asset_count"], []string{strconv.Itoa(count)}) {
+			return false, xlbFailure(400, "invalid asset count or fields")
+		}
 	}
-	assets := make([]xlbAsset, len(files))
-	for i, file := range files {
-		mediaType, _, err := mime.ParseMediaType(file.Header.Get("Content-Type"))
+	if form.Value["asset_ids"] != nil || form.Value["assets"] != nil {
+		return false, xlbFailure(400, "invalid asset fields")
+	}
+	assets := make([]xlbAsset, count)
+	indices := map[string]int{}
+	for i, metadata := range a.files {
+		field, _ := metadata["field"].(string)
+		index := indices[field]
+		indices[field]++
+		if field == "" || index >= len(form.File[field]) || metadata["ref"] != pluginruntime.FileReference(field, index) {
+			return false, xlbFailure(400, "invalid asset %d", i+1)
+		}
+		file := form.File[field][index]
+		mediaType, _ := metadata["mimeType"].(string)
+		declared, _, err := mime.ParseMediaType(file.Header.Get("Content-Type"))
 		if err != nil || len(file.Header.Values("Content-Type")) != 1 || xlbFormats[mediaType] == "" || file.Size <= 0 ||
-			a.files[i]["ref"] != pluginruntime.FileReference("assets", i) || a.files[i]["size"] != file.Size || a.files[i]["mimeType"] != file.Header.Get("Content-Type") {
+			metadata["size"] != file.Size || declared != "application/octet-stream" && declared != mediaType {
 			return false, xlbFailure(400, "invalid asset %d", i+1)
 		}
 		mediaKind, _, _ := strings.Cut(mediaType, "/")
@@ -140,21 +229,14 @@ func (a *TaskAdaptor) PrepareTaskAssets(c *gin.Context, info *relaycommon.RelayI
 	}
 	ctx := c.Request.Context()
 	auth := submit.Header.Get("Authorization")
-	detail, err := http.NewRequestWithContext(ctx, http.MethodGet, root+"models/"+url.PathEscape(model), nil)
-	if err != nil {
-		return false, xlbFailure(400, "invalid model")
-	}
-	catalog := xlbResponse(&client, detail, auth, http.StatusOK, 1<<20)
-	if data, ok := catalog["data"].(map[string]any); ok {
-		catalog = data
-	}
+	catalog := a.assetModel
 	if catalog == nil || catalog["id"] != model || (catalog["type"] != nil && catalog["type"] != kind) {
 		return false, xlbFailure(502, "invalid model detail response")
 	}
 	if !xlbModeAllows(ctx, catalog, kind, mode, assets) {
 		return false, xlbFailure(400, "unsupported model mode or asset combination")
 	}
-	ids := make([]string, 0, len(files))
+	ids := make([]string, 0, count)
 	var earliest time.Time
 	for i, asset := range assets {
 		file, err := asset.file.Open()

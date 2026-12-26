@@ -17,6 +17,7 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -3025,6 +3026,161 @@ export function buildContentRequest(ctx) {
 			assert.EqualValues(t, 0, descriptor.ContentPath[2])
 			assert.Equal(t, "bytesBase64Encoded", descriptor.ContentPath[3])
 			assert.Equal(t, "video/mp4", descriptor.MimeType)
+		})
+	}
+}
+
+func TestXiaolongbaoMultipartLifecycle(t *testing.T) {
+	service.InitHttpClient()
+	const id = "07808a0f-c8ad-4e2e-8423-d7add3a9db2f"
+	source, err := plugins.Source("xiaolongbao")
+	require.NoError(t, err)
+	plugin, err := pluginruntime.NewRegistry().RegisterFactory(source, pluginruntime.Options{Key: "xiaolongbao"})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name, mode string
+		fail       bool
+	}{
+		{"frames", "first_last_frame", false},
+		{"second upload rejected", "first_last_frame", true},
+		{"video with audio", "reference", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var uploaded, submitted, checks int
+			files := []string{"\x89PNG\r\n\x1a\n123456789", "GIF89a123456789"}
+			media := []string{"image/png", "image/gif"}
+			request := map[string]any{"prompt": "hello", "mode": tc.mode}
+			if tc.mode == "reference" {
+				files = []string{"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41", "RIFF\x24\x00\x00\x00WAVEfmt "}
+				media = []string{"video/mp4", "audio/wav"}
+				request["reference_seconds"] = 7
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "Bearer secret", r.Header.Get("Authorization"))
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/v1/models/" + id:
+					fmt.Fprintf(w, `{"id":%q,"type":"video","modes":[{"id":%q,"resolutions":["720p"],"durations":{"720p":[5]},"aspect_ratios":["16:9"]}]}`, id, tc.mode)
+				case "/v1/models/" + id + "/quote":
+					assert.Equal(t, "5", r.URL.Query().Get("seconds"))
+					if tc.mode == "reference" {
+						assert.Equal(t, "7", r.URL.Query().Get("reference_seconds"))
+					}
+					fmt.Fprint(w, `{"credits_per_request":10,"charged":false,"bills_reference_seconds":true}`)
+				case "/v1/balance":
+					fmt.Fprint(w, `{"available_credits":10}`)
+				case "/v1/assets":
+					assert.Equal(t, http.MethodPost, r.Method)
+					assert.Equal(t, "application/octet-stream", r.Header.Get("Content-Type"))
+					data, err := io.ReadAll(r.Body)
+					assert.NoError(t, err)
+					if uploaded < len(files) {
+						assert.Equal(t, files[uploaded], string(data))
+						assert.Equal(t, media[uploaded], r.URL.Query().Get("type"))
+					}
+					assert.Equal(t, int64(len(data)), r.ContentLength)
+					uploaded++
+					if tc.fail && uploaded == 2 {
+						w.WriteHeader(400)
+						return
+					}
+					w.WriteHeader(201)
+					fmt.Fprintf(w, `{"id":"ref-%d","expires_at":"2099-01-01T00:00:00Z"}`, uploaded)
+				case "/v1/videos":
+					submitted++
+					assert.NotEmpty(t, r.Header.Get("Idempotency-Key"))
+					data, err := io.ReadAll(r.Body)
+					assert.NoError(t, err)
+					assert.JSONEq(t, `{"model":"`+id+`","prompt":"hello","mode":"`+tc.mode+`","resolution":"720p","aspect_ratio":"16:9","seconds":5,"asset_ids":["ref-1","ref-2"]}`, string(data))
+					fmt.Fprint(w, `{"id":"up","status":"queued","stage":"preparing_submission"}`)
+				case "/v1/tasks/up":
+					http.NotFound(w, r)
+				case "/v1/videos/up":
+					checks++
+					if checks == 2 {
+						fmt.Fprint(w, `{"status":"completed","stage":"requires_review","seconds":5,"reference_seconds":9}`)
+						return
+					}
+					w.Header().Set("Retry-After", "120")
+					fmt.Fprint(w, `{"stage":"requires_review","poll_after_seconds":30}`)
+				default:
+					t.Errorf("unexpected path %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			a := New(plugin)
+			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: server.URL, ApiKey: "secret", ChannelType: constant.ChannelTypeTaskPlugin}, OriginModelName: id, TaskRelayInfo: &relaycommon.TaskRelayInfo{PublicTaskID: "task_public"}}
+			info.Action = "reference_to_video"
+			a.Init(info)
+			var buf bytes.Buffer
+			mw := multipart.NewWriter(&buf)
+			for i, name := range []string{"z_first", "a_last"} {
+				part, err := mw.CreateFormFile(name, name)
+				require.NoError(t, err)
+				_, err = io.WriteString(part, files[i])
+				require.NoError(t, err)
+			}
+			require.NoError(t, mw.Close())
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", &buf)
+			c.Request.Header.Set("Content-Type", mw.FormDataContentType())
+			c.Set("task_request", request)
+			require.Nil(t, a.ValidateRequestAndSetAction(c, info))
+			assert.Equal(t, map[string]float64{"seconds": 5}, a.EstimateBilling(c, info))
+			facts, err := a.ExtractUsageFactsValidated(c, info)
+			require.NoError(t, err)
+			assert.EqualValues(t, 10, facts["quote_credits"])
+			if tc.mode == "reference" {
+				assert.EqualValues(t, 7, facts["reference_seconds"])
+			}
+			assert.Zero(t, uploaded)
+			prepared, prepErr := a.PrepareTaskAssets(c, info)
+			assert.Equal(t, 2, uploaded)
+			if tc.fail {
+				require.NotNil(t, prepErr)
+				assert.True(t, prepErr.NoRetry)
+				assert.Zero(t, submitted)
+				return
+			}
+			require.Nil(t, prepErr, "%+v", prepErr)
+			require.True(t, prepared)
+			prepared, prepErr = a.PrepareTaskAssets(c, info)
+			require.Nil(t, prepErr)
+			require.True(t, prepared)
+			body, err := a.BuildRequestBody(c, info)
+			require.NoError(t, err)
+			assert.Equal(t, 2, uploaded)
+			resp, err := a.DoRequest(c, info, body)
+			require.NoError(t, err)
+			parsed, taskErr := a.ParseResponse(c, resp, info)
+			require.Nil(t, taskErr)
+			require.Equal(t, "up", parsed.UpstreamTaskID)
+			task := &model.Task{Platform: "xiaolongbao", Action: info.Action, PrivateData: model.TaskPrivateData{UpstreamTaskID: parsed.UpstreamTaskID, PluginState: parsed.PluginState}}
+			query, err := a.FetchTask(server.URL, "secret", task, "")
+			require.NoError(t, err)
+			raw, err := io.ReadAll(query.Body)
+			query.Body.Close()
+			require.NoError(t, err)
+			result, err := a.ParseTaskResult(task, query, raw)
+			require.NoError(t, err)
+			assert.Equal(t, "QUEUED", result.Status)
+			task.PrivateData.PluginState = result.PluginState
+			schedule := service.XiaolongbaoPollSchedule(task)
+			assert.Equal(t, "requires_review", schedule.PauseStage)
+			assert.Greater(t, time.Until(schedule.Next), 110*time.Second)
+			if tc.mode == "reference" {
+				query, err = a.FetchTask(server.URL, "secret", task, "")
+				require.NoError(t, err)
+				raw, err = io.ReadAll(query.Body)
+				query.Body.Close()
+				require.NoError(t, err)
+				result, err = a.ParseTaskResult(task, query, raw)
+				require.NoError(t, err)
+				assert.Equal(t, "SUCCESS", result.Status)
+				assert.EqualValues(t, 9, result.UsageFacts["reference_seconds"])
+			}
+			assert.Equal(t, 1, submitted)
 		})
 	}
 }

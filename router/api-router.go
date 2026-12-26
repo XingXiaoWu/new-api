@@ -265,6 +265,9 @@ func SetApiRouter(router *gin.Engine) {
 		taskPluginRoute.Use(middleware.RootAuth())
 		{
 			taskPluginRoute.GET("", controller.ListTaskPlugins)
+			taskPluginRoute.GET("/xiaolongbao/:channel_id/models/:id", controller.XiaolongbaoLookup)
+			taskPluginRoute.GET("/xiaolongbao/:channel_id/models/:id/quote", controller.XiaolongbaoLookup)
+			taskPluginRoute.GET("/xiaolongbao/:channel_id/balance", controller.XiaolongbaoLookup)
 			taskPluginRoute.POST("", controller.UploadTaskPlugin)
 			taskPluginRoute.PUT("", controller.UploadTaskPlugin)
 			taskPluginRoute.GET("/runtime/status", controller.GetTaskPluginRuntime)

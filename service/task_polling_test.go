@@ -1227,3 +1227,47 @@ func TestTaskReportsOnceAtTheFinalState(t *testing.T) {
 	sweepTimedOutTasks(context.Background())
 	assert.Equal(t, []string{"report_once:SUCCESS", "fails:FAILURE", "times_out:FAILURE"}, reported)
 }
+
+func TestXiaolongbaoPollResumesSameTaskAfterKeyChange(t *testing.T) {
+	truncate(t)
+	ch := &model.Channel{Id: 511, Type: constant.ChannelTypeTaskPlugin, Key: "expired-test-key", Status: common.ChannelStatusEnabled}
+	task := makeTask(511, ch.Id, 4000, 511, BillingSourceWallet, 0)
+	task.Platform = "xiaolongbao"
+	task.PrivateData.UpstreamTaskID = "original-task"
+	task.PrivateData.PluginState = []byte(`{"usage":{"seconds":5}}`)
+	require.NoError(t, model.DB.Create(task).Error)
+	tasks := map[string]*model.Task{"original-task": task}
+	adaptor := &scriptedPollingAdaptor{statusCode: http.StatusUnauthorized}
+	require.NoError(t, updateVideoSingleTask(t.Context(), adaptor, ch, "original-task", tasks))
+	var saved model.Task
+	require.NoError(t, model.DB.First(&saved, task.ID).Error)
+	assert.Equal(t, "authorization_required", XiaolongbaoPollSchedule(&saved).PauseStage)
+	assert.NotContains(t, string(saved.PrivateData.PluginState), ch.Key)
+	assert.Contains(t, string(saved.PrivateData.PluginState), `"seconds":5`)
+	assert.Zero(t, saved.PrivateData.PollFailures)
+	assert.Equal(t, 4000, saved.Quota)
+	tasks["original-task"] = &saved
+	adaptor.statusCode = http.StatusOK
+	adaptor.parse = &relaycommon.TaskInfo{Status: model.TaskStatusQueued, PluginState: []byte(`{"review":true}`)}
+	require.NoError(t, updateVideoSingleTask(t.Context(), adaptor, ch, "original-task", tasks))
+	assert.Equal(t, "authorization_required", XiaolongbaoPollSchedule(&saved).PauseStage)
+	ch.Key = "replacement-test-key"
+	require.NoError(t, updateVideoSingleTask(t.Context(), adaptor, ch, "original-task", tasks))
+	var resumed model.Task
+	require.NoError(t, model.DB.First(&resumed, task.ID).Error)
+	assert.Equal(t, "requires_review", XiaolongbaoPollSchedule(&resumed).PauseStage)
+	assert.Equal(t, "original-task", resumed.GetUpstreamTaskID())
+	assert.Equal(t, 4000, resumed.Quota)
+
+	tasks["original-task"] = &resumed
+	adaptor.statusCode = http.StatusTooManyRequests
+	adaptor.body = []byte(`{"poll_after_seconds":90}`)
+	before := time.Now()
+	require.NoError(t, updateVideoSingleTask(t.Context(), adaptor, ch, "original-task", tasks))
+	var limited model.Task
+	require.NoError(t, model.DB.First(&limited, task.ID).Error)
+	assert.GreaterOrEqual(t, XiaolongbaoPollSchedule(&limited).Next.UnixMilli(), before.Add(90*time.Second).UnixMilli())
+	assert.Equal(t, "requires_review", XiaolongbaoPollSchedule(&limited).PauseStage)
+	assert.Zero(t, limited.PrivateData.PollFailures)
+	assert.Equal(t, 4000, limited.Quota)
+}

@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +28,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
 
@@ -1222,4 +1224,84 @@ func SyncTaskPlugins() {
 	for range time.NewTicker(30 * time.Second).C {
 		SyncTaskPluginsOnce()
 	}
+}
+
+// XiaolongbaoLookup exposes only read-only account and catalog operations under RootAuth.
+// Task lookups stay on the gateway's owner-scoped task routes.
+func XiaolongbaoLookup(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	channelID, err := strconv.Atoi(c.Param("channel_id"))
+	if err != nil || channelID <= 0 {
+		c.AbortWithStatus(http.StatusBadRequest)
+		return
+	}
+	path := "/v1/balance"
+	fields := strings.Fields("available_credits permanent_credits limited_credits limited_credits_expires_at")
+	quote := strings.HasSuffix(c.FullPath(), "/quote")
+	if id := c.Param("id"); id != "" {
+		if len(id) != 36 || uuid.Validate(id) != nil {
+			c.AbortWithStatus(http.StatusBadRequest)
+			return
+		}
+		path = "/v1/models/" + id
+		fields = strings.Fields("id type name group modes capabilities assets sizes resolutions aspect_ratios max_reference_images default_resolution quote prices credit_price resolution_prices")
+		if quote {
+			path += "/quote"
+			fields = strings.Fields("model id name calculation type mode resolution seconds reference_seconds credits_per_request min_credits max_credits bills_reference_seconds charged note")
+		}
+	}
+	query := c.Request.URL.Query()
+	for name, values := range query {
+		if !quote || !slices.Contains([]string{"mode", "resolution", "seconds", "reference_seconds"}, name) || len(values) != 1 || len(values[0]) == 0 || len(values[0]) > 128 {
+			c.AbortWithStatus(http.StatusBadRequest)
+			return
+		}
+	}
+	if len(query) > 0 {
+		path += "?" + query.Encode()
+	}
+	channel, err := model.GetChannelById(channelID, true)
+	plugin, ok := jsplugin.DefaultRegistry.Get("xiaolongbao")
+	if err != nil || channel == nil || channel.Type != constant.ChannelTypeTaskPlugin || channel.GetSetting().TaskPluginKey != "xiaolongbao" || !ok {
+		c.AbortWithStatus(http.StatusNotFound)
+		return
+	}
+	key, _, keyErr := channel.GetNextEnabledKey()
+	if keyErr != nil || key == "" {
+		c.AbortWithStatus(http.StatusServiceUnavailable)
+		return
+	}
+	base := strings.TrimRight(channel.GetBaseURL(), "/")
+	if base == "" {
+		base = plugin.Meta.BaseURL
+	}
+	settings := channel.GetSetting()
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
+	defer cancel()
+	response, err := service.PluginFetcher(plugin, base, settings.Proxy, settings)(ctx, jsplugin.FetchRequest{
+		URL: base + path, Method: http.MethodGet, Headers: map[string]string{"Authorization": "Bearer " + key, "Accept": "application/json"},
+	})
+	if err == nil && (response.Status == 400 || response.Status == 404) {
+		c.AbortWithStatus(response.Status)
+		return
+	}
+	var result map[string]any
+	if err != nil || response.Status != http.StatusOK || common.Unmarshal(response.Body, &result) != nil || result["error"] != nil {
+		c.AbortWithStatus(http.StatusBadGateway)
+		return
+	}
+	if data, ok := result["data"].(map[string]any); ok {
+		result = data
+	}
+	for name := range result {
+		if !slices.Contains(fields, name) {
+			delete(result, name)
+		}
+	}
+	encoded, err := common.Marshal(result)
+	if err != nil || len(result) == 0 || bytes.Contains(encoded, []byte(key)) {
+		c.AbortWithStatus(http.StatusBadGateway)
+		return
+	}
+	common.ApiSuccess(c, result)
 }

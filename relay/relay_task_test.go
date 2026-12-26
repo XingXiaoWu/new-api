@@ -998,7 +998,9 @@ func TestRelayTaskSubmitXiaolongbaoAssets(t *testing.T) {
 			var details, uploads, submits, polls int
 			root := "/developer/v1/"
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				assert.Positive(t, billing.held)
+				if r.Method == http.MethodPost {
+					assert.Positive(t, billing.held)
+				}
 				assert.Equal(t, "Bearer selected-key", r.Header.Get("Authorization"))
 				assert.Empty(t, r.Header.Get("Cookie"))
 				w.Header().Set("Content-Type", "application/json")
@@ -1023,8 +1025,14 @@ func TestRelayTaskSubmitXiaolongbaoAssets(t *testing.T) {
 					}
 					if tc.image {
 						modes = `["text","reference"]`
+					} else {
+						modes = strings.ReplaceAll(`[{"id":"text"},`+modes[1:], `{"id":`, `{"resolutions":["720p"],"aspect_ratios":["16:9"],"durations":{"720p":[5]},"id":`)
 					}
 					io.WriteString(w, `{"id":"`+mapped+`","type":"`+kind+`","modes":`+modes+`,"max_reference_images":`+map[bool]string{true: "1", false: "2"}[tc.image]+`}`)
+				case root + "models/" + mapped + "/quote":
+					io.WriteString(w, `{"credits_per_request":10}`)
+				case root + "balance":
+					io.WriteString(w, `{"available_credits":100}`)
 				case root + "assets":
 					uploads++
 					if !assert.LessOrEqual(t, uploads, len(tc.files)) {
@@ -1072,6 +1080,7 @@ func TestRelayTaskSubmitXiaolongbaoAssets(t *testing.T) {
 					want := map[string]any{"prompt": "p", "model": mapped, "mode": tc.mode}
 					if !tc.image {
 						want["seconds"] = float64(5)
+						want["resolution"], want["aspect_ratio"] = "720p", "16:9"
 					}
 					if tc.uploads > 0 {
 						want["asset_ids"] = []any{"A", "B", "C"}[:tc.uploads]
@@ -1084,7 +1093,7 @@ func TestRelayTaskSubmitXiaolongbaoAssets(t *testing.T) {
 						return
 					}
 					io.WriteString(w, `{"id":"job","echo":"private-body"}`)
-				case root + kind + "s/job":
+				case root + "tasks/job":
 					polls++
 					assert.Equal(t, "GET", r.Method)
 					io.WriteString(w, `{"status":"running"}`)
@@ -1163,7 +1172,7 @@ func TestRelayTaskSubmitXiaolongbaoAssets(t *testing.T) {
 					assert.True(t, taskErr.NoRetry)
 				}
 				if tc.scenario == "poor" {
-					assert.Zero(t, details)
+					assert.Equal(t, 1, details)
 				}
 				return
 			}
@@ -1176,11 +1185,9 @@ func TestRelayTaskSubmitXiaolongbaoAssets(t *testing.T) {
 				units = 1
 			}
 			assert.Equal(t, int(units*0.02*common.QuotaPerUnit), result.Quota)
+			assert.Equal(t, 1, details)
 			if len(tc.files) > 0 {
-				assert.Equal(t, 1, details)
 				assert.JSONEq(t, `{"id":"job"}`, string(result.TaskData))
-			} else {
-				assert.Zero(t, details)
 			}
 			poll := taskjs.New(plugin)
 			poll.Init(info)

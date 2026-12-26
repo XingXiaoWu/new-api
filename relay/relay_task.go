@@ -388,6 +388,9 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (result *TaskS
 	// 8. 构建请求体
 	requestBody, err := adaptor.BuildRequestBody(c, info)
 	if err != nil {
+		if platform == "xiaolongbao" {
+			return nil, service.TaskErrorWrapperLocal(errors.New("reference upload failed"), "build_request_failed", http.StatusBadGateway)
+		}
 		return nil, service.TaskErrorWrapper(err, "build_request_failed", http.StatusInternalServerError, common.UpstreamAddresses(c)...)
 	}
 	// The egress request plugins check the body the attempt sends; the
@@ -409,8 +412,14 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (result *TaskS
 	// Any 2xx is a successful submission: task APIs commonly answer 201 Created
 	// or 202 Accepted, and parseSubmitResponse receives the exact status code.
 	if resp.StatusCode/100 != 2 {
+		if platform == "xiaolongbao" && resp.StatusCode == http.StatusPaymentRequired {
+			return nil, service.TaskErrorWrapperLocal(errors.New("insufficient upstream credits"), "upstream_credit_error", resp.StatusCode)
+		}
 		if uploaded {
 			return nil, service.TaskErrorWrapper(errors.New("generation with uploaded assets failed"), "fail_to_fetch_task", resp.StatusCode)
+		}
+		if platform == "xiaolongbao" {
+			return nil, service.TaskErrorWrapperLocal(errors.New("upstream rejected generation"), "fail_to_fetch_task", http.StatusBadGateway)
 		}
 		responseBody, _ := io.ReadAll(resp.Body)
 		return nil, service.TaskErrorWrapper(fmt.Errorf("%s", string(responseBody)), "fail_to_fetch_task", resp.StatusCode, common.UpstreamAddresses(c)...)

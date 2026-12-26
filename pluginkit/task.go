@@ -38,6 +38,8 @@ var ErrSubmitClientResponse = errors.New("parseSubmitResponse must not return cl
 // (buildSubmitRequest, buildQueryRequest, buildBatchQueryRequest,
 // buildContentRequest).
 type RequestDescriptor struct {
+	FallbackURL    string            `json:"fallbackURL,omitempty"`
+	UsageData      map[string]any    `json:"usageData,omitempty"`
 	ResponseType   string            `json:"responseType"`
 	URL            string            `json:"url"`
 	Method         string            `json:"method"`
@@ -63,6 +65,8 @@ type RequestDescriptor struct {
 // JSON order returns it: decoded from the JSON.stringify text of the result,
 // with the body kept as that text.
 type orderedRequestDescriptor struct {
+	FallbackURL    string            `json:"fallbackURL,omitempty"`
+	UsageData      map[string]any    `json:"usageData,omitempty"`
 	ResponseType   string            `json:"responseType"`
 	URL            string            `json:"url"`
 	Method         string            `json:"method"`
@@ -101,7 +105,7 @@ func (p *LoadedPlugin) CallRequestDescriptor(ctx context.Context, hook string, a
 		return RequestDescriptor{}, err
 	}
 	descriptor := RequestDescriptor{
-		ResponseType: ordered.ResponseType, URL: ordered.URL, Method: ordered.Method, Headers: ordered.Headers,
+		FallbackURL: ordered.FallbackURL, UsageData: ordered.UsageData, ResponseType: ordered.ResponseType, URL: ordered.URL, Method: ordered.Method, Headers: ordered.Headers,
 		Credentialless: ordered.Credentialless, Action: ordered.Action, Model: ordered.Model,
 		RewriteModel: ordered.RewriteModel, BodyType: ordered.BodyType, Parts: ordered.Parts,
 		ContentPath: ordered.ContentPath, MimeType: ordered.MimeType,

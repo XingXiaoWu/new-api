@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -112,6 +113,9 @@ func sweepTimedOutTasks(ctx context.Context) {
 	timedOutCount := 0
 
 	for _, task := range tasks {
+		if schedule := XiaolongbaoPollSchedule(task); schedule.PauseStage != "" {
+			continue
+		}
 		isLegacy := task.SubmitTime > 0 && task.SubmitTime < model.TaskRefundLegacyCutoff
 
 		oldStatus := task.Status
@@ -574,6 +578,13 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 	if privateData.Key != "" {
 		key = privateData.Key
 	}
+	schedule := XiaolongbaoPollSchedule(task)
+	if schedule.BlockedKey != "" && schedule.BlockedKey == fmt.Sprintf("%x", common.Sha256Raw([]byte(key))) {
+		return nil
+	}
+	if time.Until(schedule.Next) > 0 {
+		return nil
+	}
 	snap := task.Snapshot()
 	resp, err := adaptor.FetchTask(baseURL, key, task, proxy)
 	if err != nil {
@@ -585,11 +596,47 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassTransport, resp.StatusCode, err.Error())
 	}
 
-	logger.LogDebug(ctx, "updateVideoSingleTask response: %s", responseBody)
+	logBody := responseBody
+	if task.Platform == "xiaolongbao" {
+		logBody = nil
+		blocked := resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden
+		if blocked || resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode >= 500 && resp.Header.Get("Retry-After") != "") {
+			state := map[string]any{}
+			_ = common.Unmarshal(task.PrivateData.PluginState, &state)
+			if state == nil {
+				state = map[string]any{}
+			}
+			delete(state, "blockedKey")
+			if blocked {
+				// A revoked credential says nothing about acceptance or completion.
+				// Resume only when the channel supplies a different credential.
+				state["blockedKey"] = fmt.Sprintf("%x", common.Sha256Raw([]byte(key)))
+				logger.LogWarn(ctx, common.LogText("task poll auth failure channel_id=%d task=%s http=%d", ch.Id, task.TaskID, resp.StatusCode))
+			} else {
+				var hint struct {
+					Seconds int `json:"poll_after_seconds"`
+				}
+				_ = common.Unmarshal(responseBody, &hint)
+				retry := resp.Header.Get("Retry-After")
+				when, parseErr := http.ParseTime(retry)
+				if parseErr != nil {
+					seconds, _ := strconv.Atoi(retry)
+					when = time.Now().Add(time.Duration(min(86400, max(5, seconds))) * time.Second)
+				}
+				minimum := time.Now().Add(time.Duration(min(86400, max(5, hint.Seconds))) * time.Second)
+				state["nextPollAt"] = max(when.UnixMilli(), minimum.UnixMilli())
+			}
+			task.PrivateData.PluginState, _ = common.Marshal(state)
+			_, err = task.UpdateWithStatus(snap.Status)
+			return err
+		}
+	} else {
+		logger.LogDebug(ctx, "updateVideoSingleTask response: %s", responseBody)
+	}
 
 	switch classifyPollHTTP(resp.StatusCode) {
 	case pollClassNotFound:
-		logger.LogWarn(ctx, common.LogText("task %s poll %s (failures=%d, http=%d): %s", task.TaskID, pollClassNotFound, task.PrivateData.PollFailures, resp.StatusCode, unrecognizedPollDetail("", responseBody)))
+		logger.LogWarn(ctx, common.LogText("task %s poll %s (failures=%d, http=%d): %s", task.TaskID, pollClassNotFound, task.PrivateData.PollFailures, resp.StatusCode, unrecognizedPollDetail("", logBody)))
 		return failTaskFromPoll(ctx, adaptor, task, snap.Status, "Upstream task not found")
 	case pollClassAuth:
 		logger.LogWarn(ctx, common.LogText("task poll auth failure channel_id=%d task=%s http=%d", ch.Id, task.TaskID, resp.StatusCode))
@@ -601,7 +648,7 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 	taskResult := &relaycommon.TaskInfo{}
 	// try parse as New API response format
 	var responseItems taskdto.TaskResponse[model.Task]
-	if err = common.Unmarshal(responseBody, &responseItems); err == nil && responseItems.IsSuccess() {
+	if err = common.Unmarshal(responseBody, &responseItems); task.Platform != "xiaolongbao" && err == nil && responseItems.IsSuccess() {
 		logger.LogDebug(ctx, "updateVideoSingleTask parsed as new api response format: %+v", responseItems)
 		t := responseItems.Data
 		taskResult.TaskID = t.TaskID
@@ -614,17 +661,34 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassHookError, resp.StatusCode, err.Error())
 	}
 
-	logger.LogDebug(ctx, "updateVideoSingleTask taskResult: %+v", taskResult)
+	if task.Platform != "xiaolongbao" {
+		logger.LogDebug(ctx, "updateVideoSingleTask taskResult: %+v", taskResult)
+	}
 
 	parsedStatus := model.TaskStatus(taskResult.Status)
 	if parsedStatus == model.TaskStatusUnknown || parsedStatus == "" || !knownPollStatus(parsedStatus) {
-		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassUnrecognized, resp.StatusCode, unrecognizedPollDetail(taskResult.Reason, responseBody))
+		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassUnrecognized, resp.StatusCode, unrecognizedPollDetail(taskResult.Reason, logBody))
 	}
 	if classifyPollHTTP(resp.StatusCode) == pollClassOtherClient && isNonTerminalPollStatus(parsedStatus) {
-		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassUnrecognized, resp.StatusCode, unrecognizedPollDetail(taskResult.Reason, responseBody))
+		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassUnrecognized, resp.StatusCode, unrecognizedPollDetail(taskResult.Reason, logBody))
 	}
 
-	task.Data = redactVideoResponseBody(responseBody)
+	if task.Platform == "xiaolongbao" {
+		// Retain only artifact indices, never upstream links or accounting details.
+		var data struct {
+			Images []struct {
+				Index *int `json:"index,omitempty"`
+			} `json:"images,omitempty"`
+			Stage string `json:"stage,omitempty"`
+		}
+		_ = common.Unmarshal(responseBody, &data)
+		if data.Stage != "requires_review" || parsedStatus != model.TaskStatusQueued {
+			data.Stage = ""
+		}
+		task.Data, _ = common.Marshal(data)
+	} else {
+		task.Data = redactVideoResponseBody(responseBody)
+	}
 	if len(taskResult.PluginState) > 0 {
 		task.PrivateData.PluginState = taskResult.PluginState
 	}
@@ -925,4 +989,27 @@ func failTasksFromPoll(ctx context.Context, adaptor TaskPollingAdaptor, tasks []
 		}
 	}
 	return firstErr
+}
+
+type XiaolongbaoSchedule struct {
+	PauseStage string    `json:"-"`
+	Next       time.Time `json:"-"`
+	Review     bool      `json:"review"`
+	NextPollAt int64     `json:"nextPollAt"`
+	BlockedKey string    `json:"blockedKey"`
+}
+
+// XiaolongbaoPollSchedule reads the durable deadline shared by interactive and background polls.
+func XiaolongbaoPollSchedule(task *model.Task) XiaolongbaoSchedule {
+	var state XiaolongbaoSchedule
+	if task.Platform != "xiaolongbao" || common.Unmarshal(task.PrivateData.PluginState, &state) != nil {
+		return XiaolongbaoSchedule{}
+	}
+	if state.BlockedKey != "" {
+		state.PauseStage = "authorization_required"
+	} else if state.Review {
+		state.PauseStage = "requires_review"
+	}
+	state.Next = time.UnixMilli(state.NextPollAt)
+	return state
 }
