@@ -9,7 +9,7 @@ export const meta = {
     en: "Xiaolongbao asynchronous image and video generation",
     zh: "小笼包异步图片与视频生成",
   },
-  version: "1.1.1",
+  version: "1.2.0",
   author: { name: "QuantumNous" },
   fetchMode: "per_task",
   upstreams: ["vendor"],
@@ -54,6 +54,7 @@ function parseJsonObjectBody(ctx) {
   if (!ctx.body || ctx.body.kind !== "json") throw new Error("JSON body required");
   const body = plainObject(ctx.body.value);
   if (!body) throw new Error("request body must be an object");
+  rejectUnsupported(body, ["assets", "asset_count", "asset_url", "asset_urls", "__fileRef"], "JSON");
   return body;
 }
 
@@ -93,23 +94,23 @@ function rejectUnsupported(body, keys, kind) {
   }
 }
 
-function normalizeVideoBody(body, model) {
+function normalizeVideoBody(body, model, files) {
   rejectUnsupported(body, ["image", "images", "input_reference", "file", "files", "negative_prompt", "audio", "seed", "metadata"], "video");
   if (body.size !== undefined && body.size !== null && body.size !== "") throw new Error("size is not supported for video; use resolution");
   const prompt = trimmed(body.prompt);
   const assets = normalizeAssetIds(body.asset_ids);
-  if (!prompt && (!assets || assets.length === 0)) throw new Error("prompt is required");
+  if (!prompt && !assets && !files) throw new Error("prompt is required");
   if (body.mode != null && typeof body.mode !== "string") throw new Error("mode must be a video mode ID");
   const result = copySupported(body, ["prompt", "mode", "resolution", "aspect_ratio"]);
   result.model = model;
-  result.mode = trimmed(result.mode) || (assets ? "reference" : "text");
+  result.mode = trimmed(result.mode) || (assets || files ? "reference" : "text");
   if (body.seconds !== undefined) result.seconds = numberValue(body.seconds, "seconds", 1, MAX_SECONDS);
   else if (body.duration !== undefined) result.seconds = numberValue(body.duration, "duration", 1, MAX_SECONDS);
   if (assets) result.asset_ids = assets;
   return result;
 }
 
-function normalizeImageBody(body, model) {
+function normalizeImageBody(body, model, files) {
   rejectUnsupported(body, ["image", "images", "input_reference", "file", "files", "negative_prompt", "audio", "seed", "metadata"], "image");
   if (body.n !== undefined && Number(body.n) !== 1) throw new Error("n must be 1; Xiaolongbao does not support image batches");
   const prompt = trimmed(body.prompt);
@@ -117,17 +118,25 @@ function normalizeImageBody(body, model) {
   const assets = normalizeAssetIds(body.asset_ids);
   const result = copySupported(body, ["prompt", "mode", "size", "aspect_ratio", "resolution"]);
   result.model = model;
-  result.mode = trimmed(result.mode) || (assets ? "reference" : "text");
+  result.mode = trimmed(result.mode) || (assets || files ? "reference" : "text");
   if (result.mode !== "text" && result.mode !== "reference") throw new Error("mode must be text or reference");
   if (assets) result.asset_ids = assets;
-  if (result.mode === "reference" && !assets) throw new Error("asset_ids are required for reference image generation");
+  if (result.mode === "reference" && !assets && !files) throw new Error("asset_ids are required for reference image generation");
   return result;
 }
 
 function multipartBody(ctx) {
   if (!ctx.body || ctx.body.kind !== "multipart") throw new Error("JSON or multipart body required");
-  if ((ctx.body.files || []).length) throw new Error("reference file upload is not supported; upload assets first and provide asset_ids");
   const fields = ctx.body.fields || {};
+  const files = ctx.body.files || [];
+  if (files.length) {
+    if (files.length > 32 || files.some((file) => file.field !== "assets" || !file.size)) throw new Error("expected 1 to 32 non-empty assets");
+    if (!fields.asset_count || fields.asset_count[0] !== String(files.length)) throw new Error("asset_count does not match files");
+    const allowed = ["model", "prompt", "mode", "asset_count", "resolution", "aspect_ratio", "size", "seconds", "duration", "n"];
+    if (Object.keys(fields).some((key) => !allowed.includes(key))) throw new Error("unsupported field or asset_ids mixed with files");
+  } else if (fields.asset_count || fields.assets || fields.asset_url || fields.asset_urls) {
+    throw new Error("missing asset files");
+  }
   const result = {};
   for (const key of Object.keys(fields)) {
     const values = fields[key] || [];
@@ -149,6 +158,21 @@ function multipartBody(ctx) {
     }
   }
   return result;
+}
+
+function decodeGeneration(ctx, kind) {
+  const multipart = ctx.body && ctx.body.kind === "multipart";
+  const req = multipart ? multipartBody(ctx) : parseJsonObjectBody(ctx);
+  const files = multipart && ctx.body.files && ctx.body.files.length;
+  const model = trimmed(ctx.model);
+  const body = kind === "image" ? normalizeImageBody(req, model, files) : normalizeVideoBody(req, model, files);
+  if (files) {
+    if (body.mode === "text" || body.mode === "frames") throw new Error("a reference or frame mode ID is required");
+    // Keep only the count through decoding. The host owns the file handles.
+    body.asset_count = files;
+  }
+  const action = kind === "image" ? "text_to_image" : body.mode === "text" ? "text_to_video" : "reference_to_video";
+  return { kind: "submit", model, action, requestBody: body };
 }
 
 const modelUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -264,7 +288,9 @@ function resolveModelID(ctx, kind, mode) {
 export function buildSubmitRequest(ctx) {
   const kind = actionKind(ctx.action);
   const body = plainObject(ctx.requestBody) || {};
-  const normalized = kind === "image" ? normalizeImageBody(body, ctx.model) : normalizeVideoBody(body, ctx.model);
+  const files = (ctx.files || []).length;
+  if (files !== (body.asset_count || 0) || (files && body.asset_ids !== undefined)) throw new Error("asset files changed after decoding");
+  const normalized = kind === "image" ? normalizeImageBody(body, ctx.model, files) : normalizeVideoBody(body, ctx.model, files);
   const model = resolveModelID(ctx, kind, normalized.mode);
   normalized.model = model;
   const headers = {
@@ -285,10 +311,12 @@ export function buildSubmitRequest(ctx) {
 
 export function parseSubmitResponse(ctx, resp) {
   const body = plainObject(resp.body) || {};
+  if (body.error && ctx.files?.length) throw new Error("generation with uploaded assets failed");
   if (body.error) throw new Error(typeof body.error === "string" ? body.error : body.error.message || "submit failed");
   const taskId = trimmed(body.id || body.task_id);
   if (!taskId) throw new Error("task_id is empty");
-  return { taskId: taskId, taskData: body };
+  // A submit response can echo private inputs. Polling only needs the job ID.
+  return { taskId: taskId, taskData: ctx.files?.length ? { id: taskId } : body };
 }
 
 function countValidImages(images) {
@@ -429,10 +457,7 @@ export function buildContentRequest(ctx) {
 export const protocols = {
   openai_image: {
     decodeRequest: function (ctx) {
-      const req = ctx.body && ctx.body.kind === "multipart" ? multipartBody(ctx) : parseJsonObjectBody(ctx);
-      const model = trimmed(ctx.model);
-      const body = normalizeImageBody(req, model);
-      return { kind: "submit", model: model, action: "text_to_image", requestBody: body };
+      return decodeGeneration(ctx, "image");
     },
     render: function (ctx, task) {
       const data = plainObject(task.data) || {};
@@ -453,10 +478,7 @@ export const protocols = {
   },
   openai_video: {
     decodeRequest: function (ctx) {
-      const req = ctx.body && ctx.body.kind === "multipart" ? multipartBody(ctx) : parseJsonObjectBody(ctx);
-      const model = trimmed(ctx.model);
-      const body = normalizeVideoBody(req, model);
-      return { kind: "submit", model: model, action: body.mode === "text" ? "text_to_video" : "reference_to_video", requestBody: body };
+      return decodeGeneration(ctx, "video");
     },
     render: function (ctx, task) {
       const data = plainObject(task.data) || {};
