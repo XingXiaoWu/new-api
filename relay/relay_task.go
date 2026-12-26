@@ -200,7 +200,7 @@ func ApplyOriginTaskAffinity(c *gin.Context, info *relaycommon.RelayInfo) *dto.T
 // 估算计费(EstimateBilling) → 计算价格 → 预扣费（重试时补足差额）→
 // 构建/发送/解析上游请求 → 提交后计费调整(AdjustBillingOnSubmit)。
 // 共享控制器编排负责未落库退款、最终额度预留、落库和结算。
-func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitResult, *dto.TaskError) {
+func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (result *TaskSubmitResult, submitErr *dto.TaskError) {
 	info.InitChannelMeta(c)
 
 	// The attempt's late request plugins see the client body before it is
@@ -366,6 +366,25 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 		}
 	}
 
+	// Upload only after reservation. Once account-bound assets are involved,
+	// never replay the attempt on another channel, even on a later submit error.
+	var uploaded bool
+	if uploader, ok := adaptor.(interface {
+		PrepareTaskAssets(*gin.Context, *relaycommon.RelayInfo) (bool, *dto.TaskError)
+	}); ok {
+		uploaded, submitErr = uploader.PrepareTaskAssets(c, info)
+		if submitErr != nil {
+			return nil, submitErr
+		}
+		if uploaded {
+			defer func() {
+				if submitErr != nil {
+					submitErr.NoRetry = true
+				}
+			}()
+		}
+	}
+
 	// 8. 构建请求体
 	requestBody, err := adaptor.BuildRequestBody(c, info)
 	if err != nil {
@@ -390,6 +409,9 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	// Any 2xx is a successful submission: task APIs commonly answer 201 Created
 	// or 202 Accepted, and parseSubmitResponse receives the exact status code.
 	if resp.StatusCode/100 != 2 {
+		if uploaded {
+			return nil, service.TaskErrorWrapper(errors.New("generation with uploaded assets failed"), "fail_to_fetch_task", resp.StatusCode)
+		}
 		responseBody, _ := io.ReadAll(resp.Body)
 		return nil, service.TaskErrorWrapper(fmt.Errorf("%s", string(responseBody)), "fail_to_fetch_task", resp.StatusCode, common.UpstreamAddresses(c)...)
 	}
