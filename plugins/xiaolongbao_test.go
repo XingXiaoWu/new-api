@@ -38,9 +38,27 @@ func decodeXiaolongbaoValue(t *testing.T, value any) map[string]any {
 	return decoded
 }
 
+func mockXiaolongbao(_ context.Context, req jsplugin.FetchRequest) (jsplugin.FetchResponse, error) {
+	var body string
+	switch {
+	case strings.Contains(req.URL, "/quote?"):
+		body = `{"credits_per_request":10,"bills_reference_seconds":true,"charged":false}`
+	case strings.HasSuffix(req.URL, "/balance"):
+		body = `{"available_credits":50}`
+	default:
+		id := req.URL[strings.LastIndex(req.URL, "/")+1:]
+		if id == "bd71a54c-f055-4713-ab29-79b5bedffea3" {
+			body = `{"id":"` + id + `","type":"image","modes":["text","reference"],"sizes":["1024x1024"],"max_reference_images":2}`
+		} else {
+			body = `{"id":"` + id + `","type":"video","modes":[{"id":"text","resolutions":["720p"],"durations":{"720p":[5]},"aspect_ratios":["16:9"]},{"id":"reference","resolutions":["720p"],"durations":{"720p":[5]},"aspect_ratios":["16:9"]},{"id":"first_last_frame","resolutions":["720p"],"durations":{"720p":[5]},"aspect_ratios":["16:9"]}]}`
+		}
+	}
+	return jsplugin.FetchResponse{Status: 200, Body: []byte(body)}, nil
+}
+
 func callXiaolongbao(t *testing.T, plugin *jsplugin.LoadedPlugin, path []string, args ...any) map[string]any {
 	t.Helper()
-	value, err := plugin.Engine.CallPath(t.Context(), path[0], path[1:], args...)
+	value, err := plugin.Engine.CallPath(jsplugin.WithFetcher(t.Context(), mockXiaolongbao), path[0], path[1:], args...)
 	require.NoError(t, err)
 	return decodeXiaolongbaoValue(t, value)
 }
@@ -125,7 +143,9 @@ func TestXiaolongbaoFetchModels(t *testing.T) {
             {"object":"model","id":"v2"}
         ]}`, string(body))
 		ctx := jsplugin.WithFetcher(t.Context(), func(_ context.Context, req jsplugin.FetchRequest) (jsplugin.FetchResponse, error) {
-			assert.Equal(t, plugin.Meta.BaseURL+"/v1/models?type=video", req.URL)
+			if !strings.Contains(req.URL, "/models?type=video") {
+				return mockXiaolongbao(t.Context(), req)
+			}
 			return jsplugin.FetchResponse{Status: http.StatusOK, Body: []byte(video)}, nil
 		})
 		for _, tc := range []struct{ model, mode, wantID, wantErr string }{
@@ -209,6 +229,9 @@ func TestXiaolongbaoResolveModel(t *testing.T) {
 			var requests []jsplugin.FetchRequest
 			ctx := jsplugin.WithFetcher(t.Context(), func(_ context.Context, req jsplugin.FetchRequest) (jsplugin.FetchResponse, error) {
 				requests = append(requests, req)
+				if len(requests) > 1 {
+					return mockXiaolongbao(t.Context(), req)
+				}
 				return jsplugin.FetchResponse{Status: tc.status, Body: []byte(tc.page)}, nil
 			})
 			value, err := plugin.Engine.Call(ctx, "buildSubmitRequest", map[string]any{
@@ -223,7 +246,11 @@ func TestXiaolongbaoResolveModel(t *testing.T) {
 				assert.Equal(t, tc.wantID, got["rewriteModel"])
 				assert.Equal(t, tc.wantID, got["body"].(map[string]any)["model"])
 			}
-			require.Len(t, requests, 1)
+			if tc.wantError == "" {
+				require.Len(t, requests, 4)
+			} else {
+				require.Len(t, requests, 1)
+			}
 			assert.Equal(t, "GET", requests[0].Method)
 			assert.Equal(t, plugin.Meta.BaseURL+"/v1/models?type="+tc.kind, requests[0].URL)
 			assert.Equal(t, "Bearer key", requests[0].Headers["Authorization"])
@@ -319,11 +346,11 @@ func TestXiaolongbaoTaskParsingRenderingAndContent(t *testing.T) {
 		status string
 		want   string
 	}{
-		{"completed", "SUCCESS"},
+		{"queued", "QUEUED"}, {"completed", "SUCCESS"},
 		{"failed", "FAILURE"},
 		{"cancelled", "FAILURE"},
 	} {
-		got := callXiaolongbao(t, plugin, []string{"parseTaskResult"}, map[string]any{}, map[string]any{"status": tc.status, "stage": "processing"})
+		got := callXiaolongbao(t, plugin, []string{"parseTaskResult"}, map[string]any{}, map[string]any{"status": tc.status, "stage": "preparing_submission"})
 		assert.Equal(t, tc.want, got["status"], tc.status)
 	}
 
@@ -340,4 +367,106 @@ func TestXiaolongbaoTaskParsingRenderingAndContent(t *testing.T) {
 	})
 	assert.Equal(t, "https://api.xiaolongbao.ltd/developer/v1/videos/upstream-task/content", content["url"])
 	assert.Equal(t, "Bearer key", content["headers"].(map[string]any)["Authorization"])
+}
+
+func TestXiaolongbaoRejectsInvalidSpecBeforeSubmission(t *testing.T) {
+	plugin := newXiaolongbaoPlugin(t)
+	const video = "07808a0f-c8ad-4e2e-8423-d7add3a9db2f"
+	const image = "bd71a54c-f055-4713-ab29-79b5bedffea3"
+	for _, tc := range []struct {
+		id, action string
+		body       map[string]any
+		files      []map[string]any
+		want       string
+	}{
+		{image, "text_to_video", nil, nil, "model type"},
+		{video, "text_to_video", map[string]any{"mode": "unknown"}, nil, "mode"},
+		{video, "text_to_video", map[string]any{"aspect_ratio": "4:3"}, nil, "aspect_ratio"},
+		{video, "text_to_video", map[string]any{"resolution": "4k"}, nil, "resolution"},
+		{video, "text_to_video", map[string]any{"seconds": 6}, nil, "seconds"},
+		{video, "text_to_video", map[string]any{"reference_seconds": 2}, nil, "reference_seconds"},
+		{image, "text_to_image", map[string]any{"asset_ids": []string{"1", "2", "3"}}, nil, "Too many"},
+		{video, "reference_to_video", map[string]any{"mode": "first_last_frame", "asset_ids": []string{"1"}}, nil, "two images"},
+		{video, "reference_to_video", nil, []map[string]any{{"mimeType": "application/pdf", "size": 6}}, "format"},
+		{video, "reference_to_video", nil, []map[string]any{{"mimeType": "audio/wav", "size": (30 << 20) + 1}}, "file size"},
+		{image, "text_to_image", nil, []map[string]any{{"mimeType": "video/mp4", "size": 30}}, "Image assets"},
+	} {
+		if tc.body == nil {
+			tc.body = map[string]any{}
+		}
+		tc.body["prompt"] = "test"
+		_, err := plugin.Engine.Call(jsplugin.WithFetcher(t.Context(), mockXiaolongbao), "buildSubmitRequest", map[string]any{"baseUrl": "https://api.xiaolongbao.ltd/developer", "action": tc.action, "model": tc.id, "requestBody": tc.body, "files": tc.files})
+		require.ErrorContains(t, err, tc.want)
+	}
+}
+
+func TestXiaolongbaoQuoteAndReferenceUsage(t *testing.T) {
+	plugin := newXiaolongbaoPlugin(t)
+	request := map[string]any{"baseUrl": "https://api.xiaolongbao.ltd/developer", "action": "reference_to_video", "model": "07808a0f-c8ad-4e2e-8423-d7add3a9db2f", "requestBody": map[string]any{"asset_ids": []string{"video"}, "reference_seconds": 3}}
+	for _, tc := range []struct{ path, reply, want string }{
+		{"/quote?", `{"credits_per_request":null}`, "No valid"},
+		{"/quote?", `{"credits_per_request":0}`, "No valid"},
+		{"/balance", `{"available_credits":9}`, "Insufficient"},
+		{"", "", ""},
+	} {
+		ctx := jsplugin.WithFetcher(t.Context(), func(ctx context.Context, req jsplugin.FetchRequest) (jsplugin.FetchResponse, error) {
+			if strings.Contains(req.URL, "/quote?") {
+				assert.Contains(t, req.URL, "reference_seconds=3")
+			}
+			if tc.path != "" && strings.Contains(req.URL, tc.path) {
+				return jsplugin.FetchResponse{Status: 200, Body: []byte(tc.reply)}, nil
+			}
+			return mockXiaolongbao(ctx, req)
+		})
+		value, err := plugin.Engine.Call(ctx, "buildSubmitRequest", request)
+		if tc.want != "" {
+			require.ErrorContains(t, err, tc.want)
+			continue
+		}
+		require.NoError(t, err)
+		built := decodeXiaolongbaoValue(t, value)
+		assert.NotContains(t, built["body"], "reference_seconds")
+		usage := built["usageData"]
+		facts := callXiaolongbao(t, plugin, []string{"extractUsage"}, map[string]any{"usagePurpose": "facts", "usageData": usage})
+		assert.Equal(t, map[string]any{"seconds": 5.0, "reference_seconds": 3.0, "quote_credits": 10.0}, facts)
+		ratios := callXiaolongbao(t, plugin, []string{"extractUsage"}, map[string]any{"usagePurpose": "billing_ratios", "usageData": usage})
+		assert.Equal(t, map[string]any{"seconds": 5.0}, ratios)
+		actual := callXiaolongbao(t, plugin, []string{"extractUsageOnComplete"}, map[string]any{"state": map[string]any{"usage": usage}}, map[string]any{}, map[string]any{"reference_seconds": 4})
+		assert.Equal(t, map[string]any{"reference_seconds": 4.0}, actual)
+	}
+}
+
+func TestXiaolongbaoFailureAndAuthenticatedArtifacts(t *testing.T) {
+	plugin := newXiaolongbaoPlugin(t)
+	for _, tc := range []struct {
+		failure any
+		reason  string
+	}{
+		{"bad file", "bad file"}, {map[string]any{"message": "expired asset"}, "expired asset"},
+		{map[string]any{"code": "INSUFFICIENT_CREDITS", "message": "balance: 456"}, "Upstream credit or pricing error"},
+	} {
+		got := callXiaolongbao(t, plugin, []string{"parseTaskResult"}, map[string]any{}, map[string]any{"status": "failed", "error": tc.failure})
+		assert.Equal(t, "FAILURE", got["status"])
+		assert.Equal(t, tc.reason, got["reason"])
+	}
+	for _, tc := range []struct {
+		action, key, path string
+		data              map[string]any
+	}{
+		{"text_to_image", "image-2", "/images/original/content/2", map[string]any{"images": []any{map[string]any{"index": 2}}}},
+		{"text_to_video", "video", "/videos/original/content", map[string]any{}},
+	} {
+		ctx := map[string]any{"action": tc.action, "status": "SUCCESS", "data": tc.data}
+		artifacts, err := plugin.Engine.Call(t.Context(), "listArtifacts", ctx)
+		require.NoError(t, err)
+		require.Len(t, artifacts, 1)
+		ctx["baseUrl"] = "https://api.xiaolongbao.ltd/developer"
+		ctx["artifactKey"] = tc.key
+		ctx["upstreamTaskId"] = "original"
+		ctx["clientRequest"] = map[string]any{"method": "GET"}
+		ctx["apiKey"] = "test-key"
+		content := callXiaolongbao(t, plugin, []string{"buildContentRequest"}, ctx)
+		assert.Equal(t, "https://api.xiaolongbao.ltd/developer/v1"+tc.path, content["url"])
+		assert.Equal(t, "Bearer test-key", content["headers"].(map[string]any)["Authorization"])
+	}
 }

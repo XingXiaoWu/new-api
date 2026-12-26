@@ -238,3 +238,30 @@ func TestAccessTokenVerificationScopesAreAllListed(t *testing.T) {
 		assert.True(t, listed, "verification scope %s has no access token rule", scope)
 	}
 }
+
+func TestXiaolongbaoLookupsRequireRootSession(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.AuditLog{}))
+	engine := gin.New()
+	SetApiRouter(engine)
+	user := model.User{Username: "xlb-root", AffCode: "xlb", Role: common.RoleRootUser, Group: "default", Status: common.UserStatusEnabled}
+	require.NoError(t, model.DB.Create(&user).Error)
+	suffix, err := common.GenerateRandomCharsKey(43)
+	require.NoError(t, err)
+	raw := model.AccessTokenPrefix + suffix
+	token := model.UserAccessToken{Name: "xlb", TokenHash: model.AccessTokenFingerprint(raw), TokenHint: model.AccessTokenHint(raw)}
+	require.NoError(t, token.SetScopes([]string{"plugin:read"}))
+	require.NoError(t, model.CreateUserAccessToken(user.Id, &token, service.AccessTokenMaxPerUser))
+	const detail = "models/bd71a54c-f055-4713-ab29-79b5bedffea3"
+	for _, path := range []string{detail, detail + "/quote", "balance"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/plugin/task/xiaolongbao/1/"+path, nil)
+		guest := httptest.NewRecorder()
+		engine.ServeHTTP(guest, req)
+		assert.Equal(t, http.StatusUnauthorized, guest.Code, path)
+		req.Header.Set("Authorization", "Bearer "+raw)
+		denied := httptest.NewRecorder()
+		engine.ServeHTTP(denied, req)
+		assert.Equal(t, http.StatusForbidden, denied.Code, path)
+		assert.Contains(t, denied.Body.String(), "AUTH_SESSION_REQUIRED", path)
+	}
+}

@@ -9,12 +9,22 @@ export const meta = {
     en: "Xiaolongbao asynchronous image and video generation",
     zh: "小笼包异步图片与视频生成",
   },
-  version: "1.1.1",
+  version: "1.1.2",
   author: { name: "QuantumNous" },
   fetchMode: "per_task",
   upstreams: ["vendor"],
   baseUrl: "https://api.xiaolongbao.ltd/developer",
   usageSchema: {
+    quote_credits: {
+      type: "number",
+      unit: "credit",
+      description: { en: "Generation credit unit price", zh: "生成积分单价" },
+    },
+    reference_seconds: {
+      type: "number",
+      unit: "second",
+      description: { en: "Reference video unit price", zh: "参考视频单价" },
+    },
     image_count: {
       type: "number",
       unit: "count",
@@ -45,6 +55,7 @@ function plainObject(value) {
 }
 
 function numberValue(value, name, min, max) {
+  if (typeof value !== "number" && typeof value !== "string") throw new Error(name + " must be an integer");
   const number = Number(value);
   if (!Number.isInteger(number) || number < min || number > max) throw new Error(name + " must be an integer between " + min + " and " + max);
   return number;
@@ -93,40 +104,42 @@ function rejectUnsupported(body, keys, kind) {
   }
 }
 
-function normalizeVideoBody(body, model) {
+function normalizeVideoBody(body, model, files) {
   rejectUnsupported(body, ["image", "images", "input_reference", "file", "files", "negative_prompt", "audio", "seed", "metadata"], "video");
   if (body.size !== undefined && body.size !== null && body.size !== "") throw new Error("size is not supported for video; use resolution");
   const prompt = trimmed(body.prompt);
   const assets = normalizeAssetIds(body.asset_ids);
-  if (!prompt && (!assets || assets.length === 0)) throw new Error("prompt is required");
+  if (files.length && assets) throw new Error("provide files or asset_ids, not both");
+  if (!prompt && !assets && !files.length) throw new Error("prompt is required");
   if (body.mode != null && typeof body.mode !== "string") throw new Error("mode must be a video mode ID");
   const result = copySupported(body, ["prompt", "mode", "resolution", "aspect_ratio"]);
   result.model = model;
-  result.mode = trimmed(result.mode) || (assets ? "reference" : "text");
+  result.mode = trimmed(result.mode) || (assets || files.length ? "reference" : "text");
+  if (body.reference_seconds !== undefined) result.reference_seconds = numberValue(body.reference_seconds, "reference_seconds", 1, MAX_SECONDS);
   if (body.seconds !== undefined) result.seconds = numberValue(body.seconds, "seconds", 1, MAX_SECONDS);
   else if (body.duration !== undefined) result.seconds = numberValue(body.duration, "duration", 1, MAX_SECONDS);
   if (assets) result.asset_ids = assets;
   return result;
 }
 
-function normalizeImageBody(body, model) {
+function normalizeImageBody(body, model, files) {
   rejectUnsupported(body, ["image", "images", "input_reference", "file", "files", "negative_prompt", "audio", "seed", "metadata"], "image");
-  if (body.n !== undefined && Number(body.n) !== 1) throw new Error("n must be 1; Xiaolongbao does not support image batches");
+  if (body.n !== undefined && numberValue(body.n, "n", 1, 128) !== 1) throw new Error("n must be 1; Xiaolongbao does not support image batches");
   const prompt = trimmed(body.prompt);
   if (!prompt) throw new Error("prompt is required");
   const assets = normalizeAssetIds(body.asset_ids);
+  if (files.length && assets) throw new Error("provide files or asset_ids, not both");
   const result = copySupported(body, ["prompt", "mode", "size", "aspect_ratio", "resolution"]);
   result.model = model;
-  result.mode = trimmed(result.mode) || (assets ? "reference" : "text");
+  result.mode = trimmed(result.mode) || (assets || files.length ? "reference" : "text");
   if (result.mode !== "text" && result.mode !== "reference") throw new Error("mode must be text or reference");
   if (assets) result.asset_ids = assets;
-  if (result.mode === "reference" && !assets) throw new Error("asset_ids are required for reference image generation");
+  if (result.mode === "reference" && !assets && !files.length) throw new Error("asset_ids are required for reference image generation");
   return result;
 }
 
 function multipartBody(ctx) {
   if (!ctx.body || ctx.body.kind !== "multipart") throw new Error("JSON or multipart body required");
-  if ((ctx.body.files || []).length) throw new Error("reference file upload is not supported; upload assets first and provide asset_ids");
   const fields = ctx.body.fields || {};
   const result = {};
   for (const key of Object.keys(fields)) {
@@ -261,12 +274,84 @@ function resolveModelID(ctx, kind, mode) {
   return chosen.id;
 }
 
+function lookup(ctx, path) {
+  const response = utils.fetch({ url: ctx.baseUrl + path, headers: { Authorization: "Bearer " + ctx.apiKey, Accept: "application/json" } });
+  if (response.status === 401) throw new Error(catalogAuthError(ctx, response));
+  if (response.status !== 200) throw new Error("Xiaolongbao lookup failed with HTTP " + response.status);
+  const value = typeof response.body === "string" ? JSON.parse(response.body) : response.body;
+  if (!plainObject(value) || value.error) throw new Error("Invalid Xiaolongbao response");
+  return plainObject(value.data) || value;
+}
+
+function validateAssets(body, files, kind, detail, spec) {
+  const counts = { image: 0, video: 0, audio: 0 };
+  const total = files.length || body.asset_ids?.length || 0;
+  const caps = spec.capabilities || {};
+  const limits = spec.assets || caps.assets || {};
+  if ((body.mode === "text") !== (total === 0)) throw new Error("asset_ids or files must match mode");
+  if (total > 50 || total > (caps.max_assets ?? limits.max_count ?? 50) || total < (caps.min_assets ?? limits.min_count ?? 0)) throw new Error("Invalid asset count");
+  if (kind === "image" && total > detail.max_reference_images) throw new Error("Too many reference images");
+  if (body.mode === "first_last_frame" && total !== 2) throw new Error("First and last frames require two images");
+  for (const file of files) {
+    const mime = trimmed(file.mimeType).toLowerCase();
+    const [type, format] = mime.split("/");
+    if (!/^(image\/(png|jpeg|webp|gif)|video\/(mp4|quicktime|webm)|audio\/(mpeg|wav|mp4|aac|ogg|flac|webm))$/.test(mime)) throw new Error("Unsupported reference format");
+    if (type !== "image" && (kind === "image" || body.mode === "first_last_frame")) throw new Error("Image assets required");
+    if (!(file.size > 0 && file.size <= (type === "image" ? 25 : 30) * 1048576)) throw new Error("Invalid reference file size");
+    const formats = limits[type]?.formats || caps[type + "_formats"];
+    if (Array.isArray(formats) && !formats.includes(mime) && !formats.includes(format)) throw new Error("Unsupported model asset format");
+    counts[type]++;
+  }
+  // An existing ID carries no media metadata. Per-file checks for it belong to the account-bound upstream.
+  for (const type of Object.keys(counts)) {
+    const rule = limits[type] ?? limits[type + "s"];
+    const max = rule?.max_count ?? rule?.max ?? caps["max_" + type + "s"] ?? limits["max_" + type + "s"];
+    const min = rule?.min_count ?? rule?.min ?? caps["min_" + type + "s"];
+    const count = kind === "image" || body.mode === "first_last_frame" ? (type === "image" ? total : 0) : counts[type];
+    if (count > max || (count && (rule === false || rule?.enabled === false)) || ((files.length || !total) && count < min)) throw new Error("Invalid " + type + " count");
+  }
+  if (body.reference_seconds && (!total || (files.length && !counts.video) || body.reference_seconds > (limits.video?.max_seconds ?? caps.max_reference_seconds))) throw new Error("Invalid reference_seconds");
+}
+
 export function buildSubmitRequest(ctx) {
   const kind = actionKind(ctx.action);
   const body = plainObject(ctx.requestBody) || {};
-  const normalized = kind === "image" ? normalizeImageBody(body, ctx.model) : normalizeVideoBody(body, ctx.model);
+  const files = ctx.files || [];
+  const normalized = kind === "image" ? normalizeImageBody(body, ctx.model, files) : normalizeVideoBody(body, ctx.model, files);
   const model = resolveModelID(ctx, kind, normalized.mode);
   normalized.model = model;
+  const path = "/v1/models/" + encodeURIComponent(model);
+  const detail = lookup(ctx, path);
+  if (detail.id !== model || detail.type !== kind || !Array.isArray(detail.modes)) throw new Error("Invalid Xiaolongbao model type or ID");
+  const mode = detail.modes.find((item) => (typeof item === "string" ? item : item?.id) === normalized.mode);
+  if (!mode) throw new Error("Unsupported Xiaolongbao " + kind + " mode");
+  const spec = plainObject(mode) || {};
+  validateAssets(normalized, files, kind, detail, spec);
+  for (const key of ["resolution", "aspect_ratio", "size"]) {
+    const options = spec[key + "s"] || spec.capabilities?.[key + "s"] || detail[key + "s"];
+    if (!normalized[key] && kind === "video" && key !== "size" && Array.isArray(options)) {
+      const preferred = key === "aspect_ratio" ? "16:9" : spec.default_resolution || detail.default_resolution;
+      normalized[key] = options.includes(preferred) ? preferred : options[0];
+    }
+    if ((normalized[key] || (kind === "video" && key !== "size")) && (!Array.isArray(options) || !options.includes(normalized[key]))) throw new Error("Unsupported " + key);
+  }
+  if (kind === "video") {
+    const durations = (spec.durations || spec.capabilities?.durations)?.[normalized.resolution];
+    if (!Array.isArray(durations) || !durations.length) throw new Error("No video durations available");
+    normalized.seconds = numberValue(normalized.seconds ?? durations[0], "seconds", 1, MAX_SECONDS);
+    if (!durations.includes(normalized.seconds)) throw new Error("Unsupported seconds");
+  }
+  const query = ["mode", "resolution", "seconds", "reference_seconds"].filter((key) => normalized[key] !== undefined)
+    .map((key) => key + "=" + encodeURIComponent(normalized[key])).join("&");
+  const quote = lookup(ctx, path + "/quote?" + query);
+  const credits = quote.credits_per_request;
+  if (!Number.isFinite(credits) || credits <= 0 || quote.charged === true) throw new Error("No valid Xiaolongbao price");
+  const balance = lookup(ctx, "/v1/balance");
+  if (!Number.isFinite(balance.available_credits) || balance.available_credits < credits) throw new Error("Insufficient upstream credits");
+  const usageData = { quote_credits: credits, billsReference: quote.bills_reference_seconds === true };
+  if (kind === "video") usageData.seconds = normalized.seconds;
+  if (usageData.billsReference && normalized.reference_seconds) usageData.reference_seconds = normalized.reference_seconds;
+  delete normalized.reference_seconds;
   const headers = {
     Authorization: "Bearer " + ctx.apiKey,
     "Content-Type": "application/json",
@@ -278,6 +363,7 @@ export function buildSubmitRequest(ctx) {
     method: "POST",
     headers: headers,
     body: normalized,
+    usageData,
     action: ctx.action,
     rewriteModel: model,
   };
@@ -285,10 +371,11 @@ export function buildSubmitRequest(ctx) {
 
 export function parseSubmitResponse(ctx, resp) {
   const body = plainObject(resp.body) || {};
-  if (body.error) throw new Error(typeof body.error === "string" ? body.error : body.error.message || "submit failed");
+  if (body.error) throw new Error(taskError(ctx, body));
   const taskId = trimmed(body.id || body.task_id);
   if (!taskId) throw new Error("task_id is empty");
-  return { taskId: taskId, taskData: body };
+  const parsed = parseTaskResult(ctx, body.status || body.stage ? body : { ...body, status: "submitted" }, resp);
+  return { taskId, taskData: { status: parsed.status, stage: parsed.state.review ? "requires_review" : undefined }, state: parsed.state };
 }
 
 function countValidImages(images) {
@@ -296,18 +383,22 @@ function countValidImages(images) {
   let count = 0;
   for (const image of images) {
     const item = plainObject(image);
-    if (!item || !trimmed(item.download_url || item.url || item.b64_json)) return undefined;
+    if (!item || (!Number.isInteger(item.index) || item.index < 0) && !trimmed(item.download_url || item.url || item.b64_json)) return undefined;
     count += 1;
   }
   return count;
 }
 
 export function extractUsage(ctx) {
-  const request = plainObject(ctx.requestBody) || {};
-  if (actionKind(ctx.action) === "image") return { image_count: 1 };
+  const request = ctx.usageData || ctx.requestBody || {};
   const facts = {};
-  const seconds = request.seconds === undefined ? request.duration : request.seconds;
-  if (seconds !== undefined) facts.seconds = numberValue(seconds, "seconds", 1, MAX_SECONDS);
+  if (actionKind(ctx.action) === "image") facts.image_count = 1;
+  else if (request.seconds !== undefined || request.duration !== undefined) facts.seconds = numberValue(request.seconds ?? request.duration, "seconds", 1, MAX_SECONDS);
+  // Legacy ratios are multiplied together. The quote is already a per-request total.
+  if (ctx.usagePurpose === "facts" && ctx.usageData) {
+    facts.quote_credits = request.quote_credits;
+    if (request.reference_seconds) facts.reference_seconds = request.reference_seconds;
+  }
   return facts;
 }
 
@@ -316,24 +407,30 @@ export function extractUsageOnComplete(task, taskResult, body) {
   const facts = {};
   const imageCount = countValidImages(value.images);
   if (imageCount !== undefined) facts.image_count = imageCount;
-  const seconds = value.seconds === undefined ? value.duration : value.seconds;
-  if (seconds !== undefined) {
-    const number = Number(seconds);
-    if (Number.isInteger(number) && number >= 1 && number <= MAX_SECONDS) facts.seconds = number;
-  }
+  const seconds = value.seconds ?? value.duration;
+  if (Number.isInteger(seconds) && seconds >= 1 && seconds <= MAX_SECONDS) facts.seconds = seconds;
+  if (task.state?.usage?.billsReference && Number.isInteger(value.reference_seconds) && value.reference_seconds >= 1 && value.reference_seconds <= MAX_SECONDS) facts.reference_seconds = value.reference_seconds;
   return facts;
 }
 
 export function buildQueryRequest(ctx) {
   const kind = actionKind(ctx.action);
   return {
-    url: ctx.baseUrl + (kind === "image" ? "/v1/images/" : "/v1/videos/") + encodeURIComponent(ctx.taskId),
+    url: ctx.baseUrl + "/v1/tasks/" + encodeURIComponent(ctx.taskId),
+    fallbackURL: ctx.baseUrl + (kind === "image" ? "/v1/images/" : "/v1/videos/") + encodeURIComponent(ctx.taskId),
     method: "GET",
     headers: { Authorization: "Bearer " + ctx.apiKey, Accept: "application/json" },
   };
 }
 
-export function parseTaskResult(ctx, body) {
+function taskError(ctx, value) {
+  const error = value.error;
+  const message = trimmed(typeof error === "string" ? error : error?.message || error?.code || value.message || value.code);
+  if (/credits|balance|余额|积分/i.test(message)) return "Upstream credit or pricing error";
+  return message && !(ctx.apiKey && message.includes(ctx.apiKey)) ? message.slice(0, 512) : "task failed";
+}
+
+export function parseTaskResult(ctx, body, response) {
   const value = plainObject(body) || {};
   const terminal = trimmed(value.status).toLowerCase();
   const terminalStatuses = {
@@ -347,6 +444,7 @@ export function parseTaskResult(ctx, body) {
   };
   const raw = terminalStatuses[terminal] ? terminal : trimmed(value.stage || value.status).toLowerCase();
   const statuses = {
+    preparing_submission: "QUEUED",
     submitting: "QUEUED",
     confirming_submission: "QUEUED",
     requires_review: "QUEUED",
@@ -366,16 +464,24 @@ export function parseTaskResult(ctx, body) {
     cancelled: "FAILURE",
     canceled: "FAILURE",
   };
-  const status = statuses[raw];
-  if (!status) return { status: "UNKNOWN", reason: "unrecognized status: " + trimmed(value.status) };
-  const result = { status: status };
+  const code = value.error?.code || value.code || value.error;
+  const creditError = response?.status === 402 || code === "INSUFFICIENT_CREDITS" || code === "API_PRICING_UNAVAILABLE";
+  const status = terminalStatuses[terminal] || (creditError || (!raw && value.error) ? "FAILURE" : statuses[raw]);
+  if (!status) return { status: "UNKNOWN", state: ctx.state || {}, reason: "unrecognized status: " + trimmed(value.status) };
+  const headers = response?.headers || {};
+  const retry = trimmed(headers[Object.keys(headers).find((key) => key.toLowerCase() === "retry-after")]);
+  const now = Date.now();
+  const delay = /^\d+$/.test(retry) ? Number(retry) : (Date.parse(retry) - now) / 1000;
+  const seconds = Math.max(5, Number(value.poll_after_seconds) || 0, delay || 0);
+  const state = { review: raw === "requires_review" && status === "QUEUED", nextPollAt: now + Math.ceil(Math.min(86400, seconds) * 1000) };
+  if (ctx.usageData || ctx.state?.usage) state.usage = ctx.usageData || ctx.state.usage;
+  const result = { status, state };
   if (value.progress !== undefined) {
     const progress = Number(String(value.progress).replace("%", ""));
     if (Number.isFinite(progress) && progress >= 0 && progress <= 100) result.progress = progress + "%";
   }
   if (status === "FAILURE") {
-    const error = plainObject(value.error);
-    result.reason = trimmed(error && (error.message || error.code)) || trimmed(value.message) || "task failed";
+    result.reason = creditError ? "Upstream credit or pricing error" : taskError(ctx, value);
   }
   return result;
 }
@@ -399,13 +505,13 @@ export function listArtifacts(task) {
   if (task.status !== "SUCCESS") return [];
   const data = plainObject(task.data) || {};
   if (Array.isArray(data.images) && data.images.length) return data.images.map((image, index) => ({ key: "image-" + imageIndex(image, index), type: "image" }));
-  if (trimmed(data.download_url)) return [{ key: "video", type: "video" }];
+  if (actionKind(task.action) === "video" || data.object === "video" || trimmed(data.download_url)) return [{ key: "video", type: "video" }];
   return [];
 }
 
 export function buildContentRequest(ctx) {
   const data = plainObject(ctx.data) || {};
-  if (ctx.artifactKey === "video" && trimmed(data.download_url)) {
+  if (ctx.artifactKey === "video" && (actionKind(ctx.action) === "video" || data.object === "video" || trimmed(data.download_url))) {
     return {
       url: ctx.baseUrl + "/v1/videos/" + encodeURIComponent(ctx.upstreamTaskId) + "/content",
       method: ctx.clientRequest.method,
@@ -431,7 +537,7 @@ export const protocols = {
     decodeRequest: function (ctx) {
       const req = ctx.body && ctx.body.kind === "multipart" ? multipartBody(ctx) : parseJsonObjectBody(ctx);
       const model = trimmed(ctx.model);
-      const body = normalizeImageBody(req, model);
+      const body = normalizeImageBody(req, model, ctx.body.files || []);
       return { kind: "submit", model: model, action: "text_to_image", requestBody: body };
     },
     render: function (ctx, task) {
@@ -443,7 +549,7 @@ export const protocols = {
         data: images
           .map(function (image, index) {
             const artifact = plainObject(artifacts["image-" + imageIndex(image, index)]);
-            return { url: trimmed((artifact && artifact.url) || (image && (image.download_url || image.url))) };
+            return { url: trimmed(artifact && artifact.url) };
           })
           .filter(function (image) {
             return image.url;
@@ -455,7 +561,7 @@ export const protocols = {
     decodeRequest: function (ctx) {
       const req = ctx.body && ctx.body.kind === "multipart" ? multipartBody(ctx) : parseJsonObjectBody(ctx);
       const model = trimmed(ctx.model);
-      const body = normalizeVideoBody(req, model);
+      const body = normalizeVideoBody(req, model, ctx.body.files || []);
       return { kind: "submit", model: model, action: body.mode === "text" ? "text_to_video" : "reference_to_video", requestBody: body };
     },
     render: function (ctx, task) {
@@ -470,10 +576,11 @@ export const protocols = {
         progress: Number(String(task.progress || "0").replace("%", "")),
         created_at: task.created_at,
       };
-      if (task.updated_at) output.completed_at = task.updated_at;
+      if (data.stage === "requires_review" && task.status === "QUEUED") output.stage = data.stage;
+      if (task.updated_at && (task.status === "SUCCESS" || task.status === "FAILURE")) output.completed_at = task.updated_at;
       if (task.status === "SUCCESS") {
         const artifact = plainObject(artifacts.video);
-        const url = trimmed((artifact && artifact.url) || data.download_url);
+        const url = trimmed(artifact && artifact.url);
         if (url) output.url = url;
       }
       if (task.status === "FAILURE") output.error = { message: task.fail_reason || "task failed", code: "task_failed" };
