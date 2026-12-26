@@ -50,7 +50,7 @@ func mockXiaolongbao(_ context.Context, req jsplugin.FetchRequest) (jsplugin.Fet
 		if id == "bd71a54c-f055-4713-ab29-79b5bedffea3" {
 			body = `{"id":"` + id + `","type":"image","modes":["text","reference"],"sizes":["1024x1024"],"max_reference_images":2}`
 		} else {
-			body = `{"id":"` + id + `","type":"video","modes":[{"id":"text","resolutions":["720p"],"durations":{"720p":[5]},"aspect_ratios":["16:9"]},{"id":"reference","resolutions":["720p"],"durations":{"720p":[5]},"aspect_ratios":["16:9"]},{"id":"first_last_frame","resolutions":["720p"],"durations":{"720p":[5]},"aspect_ratios":["16:9"]}]}`
+			body = `{"id":"` + id + `","type":"video","modes":[{"id":"text","resolutions":["720p"],"durations":{"720p":[5]},"aspect_ratios":["16:9"]},{"id":"reference","assets":{"images":{"formats":["JPG"]},"videos":{"max_seconds":10}},"resolutions":["720p"],"durations":{"720p":[5]},"aspect_ratios":["16:9"]},{"id":"first_last_frame","resolutions":["720p"],"durations":{"720p":[5]},"aspect_ratios":["16:9"]}]}`
 		}
 	}
 	return jsplugin.FetchResponse{Status: 200, Body: []byte(body)}, nil
@@ -387,6 +387,8 @@ func TestXiaolongbaoRejectsInvalidSpecBeforeSubmission(t *testing.T) {
 		{video, "text_to_video", map[string]any{"reference_seconds": 2}, nil, "reference_seconds"},
 		{image, "text_to_image", map[string]any{"asset_ids": []string{"1", "2", "3"}}, nil, "Too many"},
 		{video, "reference_to_video", map[string]any{"mode": "first_last_frame", "asset_ids": []string{"1"}}, nil, "two images"},
+		{video, "reference_to_video", nil, []map[string]any{{"mimeType": "image/png", "size": 32}}, "model asset format"},
+		{video, "reference_to_video", map[string]any{"reference_seconds": 11}, []map[string]any{{"mimeType": "video/mp4", "size": 32}}, "reference_seconds"},
 		{video, "reference_to_video", nil, []map[string]any{{"mimeType": "application/pdf", "size": 6}}, "format"},
 		{video, "reference_to_video", nil, []map[string]any{{"mimeType": "audio/wav", "size": (30 << 20) + 1}}, "file size"},
 		{image, "text_to_image", nil, []map[string]any{{"mimeType": "video/mp4", "size": 30}}, "Image assets"},
@@ -448,6 +450,9 @@ func TestXiaolongbaoFailureAndAuthenticatedArtifacts(t *testing.T) {
 		got := callXiaolongbao(t, plugin, []string{"parseTaskResult"}, map[string]any{}, map[string]any{"status": "failed", "error": tc.failure})
 		assert.Equal(t, "FAILURE", got["status"])
 		assert.Equal(t, tc.reason, got["reason"])
+		submitted := callXiaolongbao(t, plugin, []string{"parseSubmitResponse"}, map[string]any{"action": "text_to_video"}, map[string]any{"body": map[string]any{"id": "original", "status": "failed", "stage": "requires_review", "error": tc.failure}})
+		assert.Equal(t, "original", submitted["taskId"])
+		assert.Equal(t, map[string]any{"status": "FAILURE", "reason": tc.reason, "progress": "100%"}, submitted["immediate"])
 	}
 	for _, tc := range []struct {
 		action, key, path string

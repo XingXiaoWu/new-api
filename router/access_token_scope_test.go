@@ -12,8 +12,10 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/gin-gonic/gin"
@@ -263,5 +265,51 @@ func TestXiaolongbaoLookupsRequireRootSession(t *testing.T) {
 		engine.ServeHTTP(denied, req)
 		assert.Equal(t, http.StatusForbidden, denied.Code, path)
 		assert.Contains(t, denied.Body.String(), "AUTH_SESSION_REQUIRED", path)
+	}
+
+	service.InitHttpClient()
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.UserSession{}))
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "Bearer test-channel-key", r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.String() {
+		case "/v1/" + detail:
+			w.Write([]byte(`{"name":"Model","available_credits":100,"secret":"test-channel-key"}`))
+		case "/v1/" + detail + "/quote?seconds=5":
+			w.Write([]byte(`{"credits_per_request":5,"charged":false,"available_credits":100}`))
+		case "/v1/balance":
+			w.Write([]byte(`{"available_credits":100,"secret":"test-channel-key"}`))
+		default:
+			t.Errorf("unexpected path: %s", r.URL)
+			w.WriteHeader(404)
+		}
+	}))
+	defer upstream.Close()
+	channel := model.Channel{Type: constant.ChannelTypeTaskPlugin, BaseURL: &upstream.URL, Key: "test-channel-key", Status: common.ChannelStatusEnabled}
+	channel.SetSetting(dto.ChannelSettings{TaskPluginKey: "xiaolongbao"})
+	require.NoError(t, model.DB.Create(&channel).Error)
+	admin := model.User{Username: "xlb-admin", AffCode: "xlba", Role: common.RoleAdminUser, Group: "default", Status: common.UserStatusEnabled}
+	require.NoError(t, model.DB.Create(&admin).Error)
+	adminSession, err := service.CreateLoginSession(admin.Id, "password", "127.0.0.1", "admin-lookup-test")
+	require.NoError(t, err)
+	bundle, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "lookup-test")
+	require.NoError(t, err)
+	for path, want := range map[string]string{detail: `"name":"Model"`, detail + "/quote?seconds=5": `"credits_per_request":5`, "balance": `"available_credits":100`} {
+		req := httptest.NewRequest(http.MethodGet, "/api/plugin/task/xiaolongbao/"+strconv.Itoa(channel.Id)+"/"+path, nil)
+		req.Header.Set("Authorization", "Bearer "+adminSession.AccessToken)
+		denied := httptest.NewRecorder()
+		engine.ServeHTTP(denied, req)
+		require.Equal(t, http.StatusForbidden, denied.Code, path)
+		assert.Contains(t, denied.Body.String(), "AUTH_INSUFFICIENT_PRIVILEGE")
+		req.Header.Set("Authorization", "Bearer "+bundle.AccessToken)
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+		assert.Contains(t, rec.Body.String(), want)
+		assert.NotContains(t, rec.Body.String(), channel.Key)
+		if path != "balance" {
+			assert.NotContains(t, rec.Body.String(), "available_credits")
+		}
 	}
 }

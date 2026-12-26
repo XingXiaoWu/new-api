@@ -24,6 +24,7 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -911,7 +912,20 @@ func presentTaskSubmission(c *gin.Context, outcome *taskSubmissionOutcome) {
 	if pinnedValue, exists := c.Get(pluginruntime.ContextKeyPinnedEndpoint); exists {
 		if pinned, ok := pinnedValue.(pluginruntime.PinnedEndpoint); ok && pinned.Protocol == "openai_video" && pinned.Operation.Name == "create" {
 			diagnostics.present(outcome.Task, "openai_video_create")
-			c.JSON(http.StatusOK, outcome.Task.ToOpenAIVideo())
+			video := outcome.Task.ToOpenAIVideo()
+			if outcome.Task.Platform == "xiaolongbao" {
+				if video.Status == dto.VideoStatusFailed {
+					video.Error = &dto.OpenAIVideoError{Code: "task_failed", Message: outcome.Task.FailReason}
+				}
+				if schedule := service.XiaolongbaoPollSchedule(outcome.Task); video.Status == dto.VideoStatusQueued && schedule.PauseStage != "" {
+					c.JSON(http.StatusOK, struct {
+						*dto.OpenAIVideo
+						Stage string `json:"stage"`
+					}{video, schedule.PauseStage})
+					return
+				}
+			}
+			c.JSON(http.StatusOK, video)
 			return
 		}
 	}

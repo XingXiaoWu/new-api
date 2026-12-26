@@ -27,13 +27,16 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/relay"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 
 	"github.com/MoeForge/moego/regexp"
 	"github.com/bytedance/gopkg/util/gopool"
@@ -149,6 +152,7 @@ func newRelayHarness(t *testing.T) *relayHarness {
 	engine := gin.New()
 	SetRelayRouter(engine)
 	SetTaskPluginProtocolRouter(engine)
+	SetTaskRouter(engine)
 	harness := &relayHarness{upstream: newFakeUpstream(t), userID: user.Id, tokenID: token.Id}
 	harness.gateway = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		harness.active.Add(1)
@@ -2302,4 +2306,239 @@ export function ingress(ctx, req) {
 	var task model.Midjourney
 	require.NoError(t, model.DB.Order("id DESC").First(&task).Error)
 	assert.Equal(t, "mail [email] a cat", task.Prompt)
+}
+
+func TestXiaolongbaoGateway(t *testing.T) {
+	h := newRelayHarness(t)
+	const id = "07808a0f-c8ad-4e2e-8423-d7add3a9db2f"
+	const key = "xlb-test-channel-secret"
+	const imageID = "bd71a54c-f055-4713-ab29-79b5bedffea3"
+	fetch := system_setting.GetFetchSetting()
+	previousFetch := *fetch
+	oldMax := constant.MaxFileDownloadMB
+	constant.MaxFileDownloadMB = 1
+	t.Cleanup(func() { constant.MaxFileDownloadMB = oldMax })
+	fetch.AllowPrivateIp = true
+	fetch.AllowedPorts = []string{strings.Split(h.gateway.URL, ":")[2]}
+	t.Cleanup(func() { *fetch = previousFetch })
+	oldURL := system_setting.TaskPublicAddress
+	system_setting.TaskPublicAddress = h.gateway.URL
+	t.Cleanup(func() { system_setting.TaskPublicAddress = oldURL })
+	_, ok := jsplugin.DefaultRegistry.Get("xiaolongbao")
+	require.True(t, ok)
+	settings := config.GlobalConfig.Get("billing_setting").(*billing_setting.BillingSetting)
+	previous, factory := settings.PluginBillingExpr, service.GetTaskAdaptorFunc
+	t.Cleanup(func() { settings.PluginBillingExpr, service.GetTaskAdaptorFunc = previous, factory })
+	service.GetTaskAdaptorFunc = func(platform constant.TaskPlatform) service.TaskPollingAdaptor { return relay.GetTaskAdaptor(platform) }
+	settings.PluginBillingExpr = map[string]string{billing_setting.PluginBillingExprKey("xiaolongbao", id): `u("quote_credits") * 0.01`}
+	ch := h.pluginChannel("xiaolongbao", key)
+	settings.PluginBillingExpr[billing_setting.PluginBillingExprKey("xiaolongbao", imageID)] = `u("image_count") * 0.02`
+	ch.Models = id + "," + imageID
+	h.install(t, ch)
+	const png = "\x89PNG\r\n\x1a\n123456789"
+	const gif = "GIF89a123456789"
+	var rejectLast atomic.Bool
+	h.upstream.respond = func(w http.ResponseWriter, _ int, r capturedRequest) {
+		assert.Equal(t, "Bearer "+key, r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		switch strings.Split(r.URL, "?")[0] {
+		case "/v1/models/" + id:
+			fmt.Fprint(w, `{"id":"`+id+`","type":"video","modes":[{"id":"first_last_frame","resolutions":["720p"],"durations":{"720p":[5]},"aspect_ratios":["16:9"]},{"id":"reference","resolutions":["720p"],"durations":{"720p":[5]},"aspect_ratios":["16:9"]}]}`)
+		case "/v1/models/" + imageID:
+			fmt.Fprint(w, `{"id":"`+imageID+`","type":"image","modes":["reference"],"max_reference_images":2}`)
+		case "/v1/images":
+			assert.Equal(t, `["first","last"]`, gjson.Get(r.Body, "asset_ids").Raw)
+			if gjson.Get(r.Body, "prompt").String() == "review" {
+				fmt.Fprint(w, `{"id":"image-review","stage":"requires_review"}`)
+				return
+			}
+			fmt.Fprint(w, `{"id":"image-task","stage":"preparing_submission"}`)
+		case "/v1/tasks/image-task":
+			fmt.Fprint(w, `{"status":"completed","images":[{"index":0},{"index":1}]}`)
+		case "/v1/images/image-task/content/0", "/v1/images/image-task/content/1":
+			w.Header().Set("Content-Type", "image/png")
+			fmt.Fprint(w, png)
+		case "/v1/models/" + id + "/quote", "/v1/models/" + imageID + "/quote":
+			if strings.Contains(r.URL, "mode=reference") && strings.Contains(r.URL, id) {
+				assert.Contains(t, r.URL, "reference_seconds=7")
+				fmt.Fprint(w, `{"credits_per_request":15,"charged":false,"bills_reference_seconds":true}`)
+				return
+			}
+			fmt.Fprint(w, `{"credits_per_request":10,"charged":false}`)
+		case "/v1/balance":
+			fmt.Fprint(w, `{"available_credits":12345}`)
+		case "/v1/assets":
+			if rejectLast.Load() && r.Body == gif {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(201)
+			if r.Body == png {
+				fmt.Fprint(w, `{"id":"first"}`)
+			} else {
+				assert.Equal(t, gif, r.Body)
+				fmt.Fprint(w, `{"id":"last"}`)
+			}
+		case "/v1/videos":
+			if gjson.Get(r.Body, "mode").String() == "reference" {
+				assert.False(t, gjson.Get(r.Body, "reference_seconds").Exists())
+				fmt.Fprint(w, `{"id":"ref-id","status":"completed","stage":"requires_review","seconds":5,"reference_seconds":9}`)
+				return
+			}
+			assert.Equal(t, `["first","last"]`, gjson.Get(r.Body, "asset_ids").Raw)
+			assert.NotEmpty(t, r.Header.Get("Idempotency-Key"))
+			if gjson.Get(r.Body, "prompt").String() == "reject" {
+				fmt.Fprint(w, `{"id":"failed-id","status":"failed","stage":"requires_review","error":{"code":"INSUFFICIENT_CREDITS","message":"available: 12345"}}`)
+				return
+			}
+			fmt.Fprint(w, `{"id":"upstream-id","stage":"requires_review","status":"queued"}`)
+		case "/v1/tasks/upstream-id":
+			fmt.Fprint(w, `{"status":"completed","stage":"requires_review","seconds":5,"credits":12345}`)
+		case "/v1/videos/upstream-id/content":
+			w.Header().Set("Content-Type", "video/mp4")
+			fmt.Fprint(w, "movie")
+		default:
+			t.Errorf("unexpected path %s", r.URL)
+			w.WriteHeader(404)
+		}
+	}
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	require.NoError(t, mw.WriteField("model", id))
+	require.NoError(t, mw.WriteField("prompt", "frames"))
+	require.NoError(t, mw.WriteField("mode", "first_last_frame"))
+	for i, name := range []string{"z_first", "a_last"} {
+		part, err := mw.CreateFormFile(name, name)
+		require.NoError(t, err)
+		_, err = io.WriteString(part, []string{png, gif}[i])
+		require.NoError(t, err)
+	}
+	require.NoError(t, mw.Close())
+	out := h.send(t, "/v1/videos", mw.FormDataContentType(), buf.String())
+	require.Equal(t, 200, out.status, out.body)
+	assert.Equal(t, common.QuotaRound(common.QuotaPerUnit*0.1), out.quota)
+	var task model.Task
+	require.NoError(t, model.DB.First(&task).Error)
+	assert.Equal(t, task.TaskID, gjson.Get(out.body, "id").String(), out.body)
+	assert.Equal(t, "requires_review", gjson.Get(out.body, "stage").String(), out.body)
+	assert.Equal(t, "requires_review", service.XiaolongbaoPollSchedule(&task).PauseStage)
+	require.Len(t, h.upstream.captured(), 6)
+	poll := func() {
+		require.NoError(t, service.UpdateVideoTasks(t.Context(), task.Platform, map[int][]string{ch.Id: {"upstream-id"}}, map[string]*model.Task{"upstream-id": &task}))
+	}
+	poll()
+	require.Len(t, h.upstream.captured(), 6)
+	var state map[string]any
+	require.NoError(t, common.Unmarshal(task.PrivateData.PluginState, &state))
+	state["nextPollAt"] = 0
+	var err error
+	task.PrivateData.PluginState, err = common.Marshal(state)
+	require.NoError(t, err)
+	poll()
+	require.EqualValues(t, model.TaskStatusSuccess, task.Status)
+	assert.NotContains(t, string(task.Data), "12345")
+	assert.Equal(t, out.quota, task.Quota)
+	for _, suffix := range []string{"", "/content"} {
+		req, err := http.NewRequest(http.MethodGet, h.gateway.URL+"/v1/videos/"+task.TaskID+suffix, nil)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+relayTestToken)
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		data, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		require.NoError(t, err)
+		require.Equal(t, 200, resp.StatusCode, string(data))
+		assert.NotContains(t, string(data), key)
+		assert.NotContains(t, string(data), "12345")
+		if suffix == "" {
+			assert.Equal(t, "completed", gjson.GetBytes(data, "status").String())
+		} else {
+			assert.Equal(t, "movie", string(data))
+		}
+	}
+	require.Len(t, h.upstream.captured(), 8)
+
+	other := model.User{Username: "other-owner", AffCode: "other", Status: common.UserStatusEnabled, Group: "default", Quota: 10000}
+	require.NoError(t, model.DB.Create(&other).Error)
+	require.NoError(t, model.DB.Create(&model.Token{UserId: other.Id, Key: "otherownertoken", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true, Group: "default"}).Error)
+	for _, path := range []string{"/v1/videos/" + task.TaskID, "/v1/videos/" + task.TaskID + "/content", "/v1/tasks/" + task.TaskID} {
+		req, err := http.NewRequest(http.MethodGet, h.gateway.URL+path, nil)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer otherownertoken")
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		resp.Body.Close()
+		want := http.StatusNotFound
+		if path == "/v1/videos/"+task.TaskID {
+			want = http.StatusBadRequest
+		}
+		assert.Equal(t, want, resp.StatusCode, path)
+	}
+	require.Len(t, h.upstream.captured(), 8)
+
+	rejectLast.Store(true)
+	out = h.send(t, "/v1/videos", mw.FormDataContentType(), buf.String())
+	rejectLast.Store(false)
+	assert.Equal(t, http.StatusBadGateway, out.status, out.body)
+	assert.Zero(t, out.quota)
+	failed := h.upstream.captured()[8:]
+	require.Len(t, failed, 5)
+	assert.Equal(t, gif, failed[4].Body)
+	assert.Empty(t, requestsTo(failed, "/v1/videos"))
+
+	out = h.send(t, "/v1/videos", "application/json", `{"model":"`+id+`","prompt":"reject","mode":"first_last_frame","asset_ids":["first","last"]}`)
+	require.Equal(t, http.StatusOK, out.status, out.body)
+	assert.Zero(t, out.quota)
+	assert.Equal(t, "failed", gjson.Get(out.body, "status").String())
+	assert.Equal(t, "Upstream credit or pricing error", gjson.Get(out.body, "error.message").String())
+	assert.NotContains(t, out.body, "12345")
+	assert.NotContains(t, out.body, "requires_review")
+	assert.Len(t, requestsTo(h.upstream.captured(), "/v1/videos"), 2)
+
+	// An accepted replay can already be terminal. Settle the measured duration,
+	// not the estimate or the per-request quote on top of the configured rates.
+	settings.PluginBillingExpr[billing_setting.PluginBillingExprKey("xiaolongbao", id)] = `u("seconds") * 0.01 + u("reference_seconds") * 0.02`
+	out = h.send(t, "/v1/videos", "application/json", `{"model":"`+id+`","prompt":"animate","mode":"reference","asset_ids":["clip"],"reference_seconds":7}`)
+	require.Equal(t, http.StatusOK, out.status, out.body)
+	assert.Equal(t, "completed", gjson.Get(out.body, "status").String())
+	assert.Equal(t, common.QuotaRound(common.QuotaPerUnit*0.23), out.quota)
+
+	out = h.send(t, "/v1/images/generations", "application/json", `{"model":"`+imageID+`","prompt":"review","asset_ids":["first","last"]}`)
+	require.Equal(t, http.StatusAccepted, out.status, out.body)
+	assert.Equal(t, "requires_review", gjson.Get(out.body, "stage").String())
+	publicID := gjson.Get(out.body, "id").String()
+	require.NotEmpty(t, publicID)
+	assert.NotEqual(t, "image-review", publicID)
+	req, err := http.NewRequest(http.MethodGet, h.gateway.URL+"/v1/tasks/"+publicID, nil)
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer "+relayTestToken)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	data, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(data))
+	assert.Contains(t, string(data), publicID)
+	assert.NotContains(t, string(data), "image-review")
+	assert.NotContains(t, string(data), key)
+	assert.NotContains(t, string(data), "quote_credits")
+
+	buf.Reset()
+	mw = multipart.NewWriter(&buf)
+	require.NoError(t, mw.WriteField("model", imageID))
+	require.NoError(t, mw.WriteField("prompt", "edit"))
+	require.NoError(t, mw.WriteField("response_format", "b64_json"))
+	for _, file := range []string{png, gif} {
+		part, err := mw.CreateFormFile("image", "input")
+		require.NoError(t, err)
+		_, err = io.WriteString(part, file)
+		require.NoError(t, err)
+	}
+	require.NoError(t, mw.Close())
+	out = h.send(t, "/v1/images/edits", mw.FormDataContentType(), buf.String())
+	require.Equal(t, http.StatusOK, out.status, out.body)
+	assert.Equal(t, common.QuotaRound(common.QuotaPerUnit*0.04), out.quota)
+	for _, path := range []string{"data.0.b64_json", "data.1.b64_json"} {
+		assert.Equal(t, base64.StdEncoding.EncodeToString([]byte(png)), gjson.Get(out.body, path).String(), out.body)
+	}
 }

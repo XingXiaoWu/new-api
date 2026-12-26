@@ -298,8 +298,13 @@ function validateAssets(body, files, kind, detail, spec) {
     if (!/^(image\/(png|jpeg|webp|gif)|video\/(mp4|quicktime|webm)|audio\/(mpeg|wav|mp4|aac|ogg|flac|webm))$/.test(mime)) throw new Error("Unsupported reference format");
     if (type !== "image" && (kind === "image" || body.mode === "first_last_frame")) throw new Error("Image assets required");
     if (!(file.size > 0 && file.size <= (type === "image" ? 25 : 30) * 1048576)) throw new Error("Invalid reference file size");
-    const formats = limits[type]?.formats || caps[type + "_formats"];
-    if (Array.isArray(formats) && !formats.includes(mime) && !formats.includes(format)) throw new Error("Unsupported model asset format");
+    const rule = limits[type] ?? limits[type + "s"];
+    const formats = rule?.formats ?? caps[type + "_formats"];
+    const extension = { "image/jpeg": "jpg", "video/quicktime": "mov", "audio/mpeg": "mp3", "audio/mp4": "m4a" }[mime];
+    if (Array.isArray(formats) && !formats.some((item) => {
+      const name = trimmed(item).toLowerCase();
+      return name === mime || name === format || name === extension;
+    })) throw new Error("Unsupported model asset format");
     counts[type]++;
   }
   // An existing ID carries no media metadata. Per-file checks for it belong to the account-bound upstream.
@@ -310,7 +315,7 @@ function validateAssets(body, files, kind, detail, spec) {
     const count = kind === "image" || body.mode === "first_last_frame" ? (type === "image" ? total : 0) : counts[type];
     if (count > max || (count && (rule === false || rule?.enabled === false)) || ((files.length || !total) && count < min)) throw new Error("Invalid " + type + " count");
   }
-  if (body.reference_seconds && (!total || (files.length && !counts.video) || body.reference_seconds > (limits.video?.max_seconds ?? caps.max_reference_seconds))) throw new Error("Invalid reference_seconds");
+  if (body.reference_seconds && (!total || body.mode === "first_last_frame" || (files.length && !counts.video) || body.reference_seconds > (limits.video?.max_seconds ?? limits.videos?.max_seconds ?? caps.max_reference_seconds))) throw new Error("Invalid reference_seconds");
 }
 
 export function buildSubmitRequest(ctx) {
@@ -329,6 +334,7 @@ export function buildSubmitRequest(ctx) {
   validateAssets(normalized, files, kind, detail, spec);
   for (const key of ["resolution", "aspect_ratio", "size"]) {
     const options = spec[key + "s"] || spec.capabilities?.[key + "s"] || detail[key + "s"];
+    if (normalized[key] !== undefined && typeof normalized[key] !== "string") throw new Error("Unsupported " + key);
     if (!normalized[key] && kind === "video" && key !== "size" && Array.isArray(options)) {
       const preferred = key === "aspect_ratio" ? "16:9" : spec.default_resolution || detail.default_resolution;
       normalized[key] = options.includes(preferred) ? preferred : options[0];
@@ -371,11 +377,21 @@ export function buildSubmitRequest(ctx) {
 
 export function parseSubmitResponse(ctx, resp) {
   const body = plainObject(resp.body) || {};
-  if (body.error) throw new Error(taskError(ctx, body));
   const taskId = trimmed(body.id || body.task_id);
-  if (!taskId) throw new Error("task_id is empty");
-  const parsed = parseTaskResult(ctx, body.status || body.stage ? body : { ...body, status: "submitted" }, resp);
-  return { taskId, taskData: { status: parsed.status, stage: parsed.state.review ? "requires_review" : undefined }, state: parsed.state };
+  if (!taskId) throw new Error(body.error ? taskError(ctx, body) : "task_id is empty");
+  const parsed = parseTaskResult(ctx, body.status || body.stage || body.error ? body : { ...body, status: "submitted" }, resp);
+  const taskData = { status: parsed.status, stage: parsed.state.review ? "requires_review" : undefined };
+  const result = { taskId, taskData, state: parsed.state };
+  if (parsed.status === "FAILURE") {
+    result.immediate = { status: "FAILURE", reason: parsed.reason, progress: "100%" };
+  } else if (parsed.status === "SUCCESS" && actionKind(ctx.action) === "video") {
+    const facts = extractUsageOnComplete({ state: parsed.state, action: ctx.action }, parsed, body);
+    taskData.seconds = facts.seconds;
+    taskData.reference_seconds = facts.reference_seconds;
+    result.immediate = { status: "SUCCESS", progress: "100%" };
+  }
+  // Image content needs a durable artifact index. The host discards immediate image data.
+  return result;
 }
 
 function countValidImages(images) {
@@ -576,7 +592,7 @@ export const protocols = {
         progress: Number(String(task.progress || "0").replace("%", "")),
         created_at: task.created_at,
       };
-      if (data.stage === "requires_review" && task.status === "QUEUED") output.stage = data.stage;
+      if (data.stage === "requires_review" && output.status === "queued") output.stage = data.stage;
       if (task.updated_at && (task.status === "SUCCESS" || task.status === "FAILURE")) output.completed_at = task.updated_at;
       if (task.status === "SUCCESS") {
         const artifact = plainObject(artifacts.video);

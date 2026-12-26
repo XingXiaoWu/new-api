@@ -3046,7 +3046,7 @@ func TestXiaolongbaoMultipartLifecycle(t *testing.T) {
 		{"video with audio", "reference", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var uploaded, submitted int
+			var uploaded, submitted, checks int
 			files := []string{"\x89PNG\r\n\x1a\n123456789", "GIF89a123456789"}
 			media := []string{"image/png", "image/gif"}
 			request := map[string]any{"prompt": "hello", "mode": tc.mode}
@@ -3096,6 +3096,11 @@ func TestXiaolongbaoMultipartLifecycle(t *testing.T) {
 				case "/v1/tasks/up":
 					http.NotFound(w, r)
 				case "/v1/videos/up":
+					checks++
+					if checks == 2 {
+						fmt.Fprint(w, `{"status":"completed","stage":"requires_review","seconds":5,"reference_seconds":9}`)
+						return
+					}
 					w.Header().Set("Retry-After", "120")
 					fmt.Fprint(w, `{"stage":"requires_review","poll_after_seconds":30}`)
 				default:
@@ -3156,6 +3161,17 @@ func TestXiaolongbaoMultipartLifecycle(t *testing.T) {
 			schedule := service.XiaolongbaoPollSchedule(task)
 			assert.Equal(t, "requires_review", schedule.PauseStage)
 			assert.Greater(t, time.Until(schedule.Next), 110*time.Second)
+			if tc.mode == "reference" {
+				query, err = a.FetchTask(server.URL, "secret", task, "")
+				require.NoError(t, err)
+				raw, err = io.ReadAll(query.Body)
+				query.Body.Close()
+				require.NoError(t, err)
+				result, err = a.ParseTaskResult(task, query, raw)
+				require.NoError(t, err)
+				assert.Equal(t, "SUCCESS", result.Status)
+				assert.EqualValues(t, 9, result.UsageFacts["reference_seconds"])
+			}
 			assert.Equal(t, 1, submitted)
 		})
 	}

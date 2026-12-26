@@ -1258,4 +1258,16 @@ func TestXiaolongbaoPollResumesSameTaskAfterKeyChange(t *testing.T) {
 	assert.Equal(t, "requires_review", XiaolongbaoPollSchedule(&resumed).PauseStage)
 	assert.Equal(t, "original-task", resumed.GetUpstreamTaskID())
 	assert.Equal(t, 4000, resumed.Quota)
+
+	tasks["original-task"] = &resumed
+	adaptor.statusCode = http.StatusTooManyRequests
+	adaptor.body = []byte(`{"poll_after_seconds":90}`)
+	before := time.Now()
+	require.NoError(t, updateVideoSingleTask(t.Context(), adaptor, ch, "original-task", tasks))
+	var limited model.Task
+	require.NoError(t, model.DB.First(&limited, task.ID).Error)
+	assert.GreaterOrEqual(t, XiaolongbaoPollSchedule(&limited).Next.UnixMilli(), before.Add(90*time.Second).UnixMilli())
+	assert.Equal(t, "requires_review", XiaolongbaoPollSchedule(&limited).PauseStage)
+	assert.Zero(t, limited.PrivateData.PollFailures)
+	assert.Equal(t, 4000, limited.Quota)
 }
