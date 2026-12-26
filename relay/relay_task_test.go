@@ -899,13 +899,15 @@ func TestRelayTaskSubmitXiaolongbaoAssets(t *testing.T) {
 	service.InitHttpClient()
 	saveBillingConfig(t)
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
-		billing_setting.PluginBillingExprOption: `{"xiaolongbao::canvas":"tier(\"video\", u(\"seconds\") * 0.02)","xiaolongbao::art":"tier(\"image\", u(\"image_count\") * 0.02)"}`,
+		billing_setting.PluginBillingExprOption: `{"independent-media::canvas":"tier(\"video\", u(\"seconds\") * 0.02)","independent-media::art":"tier(\"image\", u(\"image_count\") * 0.02)"}`,
 		"billing_setting.billing_mode":          `{}`, "billing_setting.billing_expr": `{}`, "group_ratio_setting.group_ratio": `{"default":1}`,
 	}))
 	source, err := builtinplugins.Source("xiaolongbao")
 	require.NoError(t, err)
 	registry := pluginruntime.NewRegistry()
-	plugin, err := registry.RegisterFactory(source, pluginruntime.Options{Key: "xiaolongbao"})
+	// A separately uploaded driver controls both the upload endpoint and the ID field.
+	source = strings.NewReplacer(`key: "xiaolongbao"`, `key: "independent-media"`, "/v1/assets?", "/v1/references?", `idField: "asset_ids"`, `idField: "references"`).Replace(source)
+	plugin, err := registry.RegisterFactory(source, pluginruntime.Options{Key: "independent-media"})
 	require.NoError(t, err)
 	const mapped = "bd71a54c-f055-4713-ab29-79b5bedffea3"
 	type file struct{ mime, raw string }
@@ -1033,7 +1035,7 @@ func TestRelayTaskSubmitXiaolongbaoAssets(t *testing.T) {
 					io.WriteString(w, `{"credits_per_request":10}`)
 				case root + "balance":
 					io.WriteString(w, `{"available_credits":100}`)
-				case root + "assets":
+				case root + "references":
 					uploads++
 					if !assert.LessOrEqual(t, uploads, len(tc.files)) {
 						return
@@ -1083,7 +1085,7 @@ func TestRelayTaskSubmitXiaolongbaoAssets(t *testing.T) {
 						want["resolution"], want["aspect_ratio"] = "720p", "16:9"
 					}
 					if tc.uploads > 0 {
-						want["asset_ids"] = []any{"A", "B", "C"}[:tc.uploads]
+						want["references"] = []any{"A", "B", "C"}[:tc.uploads]
 					} else if tc.scenario == "manual" {
 						want["asset_ids"] = []any{"known"}
 					}

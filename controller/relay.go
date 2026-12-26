@@ -913,11 +913,11 @@ func presentTaskSubmission(c *gin.Context, outcome *taskSubmissionOutcome) {
 		if pinned, ok := pinnedValue.(pluginruntime.PinnedEndpoint); ok && pinned.Protocol == "openai_video" && pinned.Operation.Name == "create" {
 			diagnostics.present(outcome.Task, "openai_video_create")
 			video := outcome.Task.ToOpenAIVideo()
-			if outcome.Task.Platform == "xiaolongbao" {
+			if schedule := service.PluginPollSchedule(outcome.Task); schedule.Managed {
 				if video.Status == dto.VideoStatusFailed {
 					video.Error = &dto.OpenAIVideoError{Code: "task_failed", Message: outcome.Task.FailReason}
 				}
-				if schedule := service.XiaolongbaoPollSchedule(outcome.Task); video.Status == dto.VideoStatusQueued && schedule.PauseStage != "" {
+				if video.Status == dto.VideoStatusQueued && schedule.PauseStage != "" {
 					c.JSON(http.StatusOK, struct {
 						*dto.OpenAIVideo
 						Stage string `json:"stage"`

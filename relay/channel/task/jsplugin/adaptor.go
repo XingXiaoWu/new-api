@@ -55,7 +55,6 @@ type TaskAdaptor struct {
 	requestHeaders map[string]string
 	files          []map[string]any
 	assetExpiry    time.Time
-	assetModel     map[string]any
 	// hookRequestBody is hookRequestSource as hooks receive it.
 	hookRequestSource map[string]any
 	hookRequestBody   any
@@ -297,9 +296,9 @@ func (a *TaskAdaptor) BuildRequestBody(c *gin.Context, info *relaycommon.RelayIn
 	if err != nil {
 		return nil, err
 	}
-	if a.plugin.Meta.Key == "xiaolongbao" && len(a.files) > 0 {
+	if a.plugin.Meta.BinaryUploads() && len(a.files) > 0 {
 		if a.assetExpiry.IsZero() {
-			return nil, errors.New("missing Xiaolongbao asset uploads")
+			return nil, errors.New("missing asset uploads")
 		}
 		return bytes.NewReader(descriptor.BodyText), nil
 	}
@@ -420,7 +419,7 @@ func inlineJSONFilePlaceholders(c *gin.Context, body any) (any, error) {
 
 func (a *TaskAdaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, body io.Reader) (*http.Response, error) {
 	if !a.assetExpiry.IsZero() && !time.Now().Before(a.assetExpiry) {
-		return nil, errors.New("Xiaolongbao asset expired before submission")
+		return nil, errors.New("asset expired before submission")
 	}
 	wasStream := info.IsStream
 	info.IsStream = false
@@ -662,6 +661,9 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 	}
 	return response, nil
 }
+
+// TaskPlugin identifies the exact generation pinned to this attempt.
+func (a *TaskAdaptor) TaskPlugin() *pluginruntime.LoadedPlugin { return a.plugin }
 
 func (a *TaskAdaptor) GetModelList() []string { return append([]string(nil), a.plugin.Meta.Models...) }
 func (a *TaskAdaptor) GetChannelName() string { return a.plugin.Meta.Name }
@@ -978,6 +980,12 @@ func (a *TaskAdaptor) ParseTaskResult(task *model.Task, resp *http.Response, bod
 		RemoteUrl:        parsed.RemoteURL,
 		CompletionTokens: positiveInt(parsed.CompletionTokens),
 		TotalTokens:      positiveInt(parsed.TotalTokens),
+	}
+	if a.plugin.Meta.ManagedPolling() {
+		if len(parsed.TaskData) > maxTaskPluginPersistedJSONBytes {
+			return nil, errors.New("oversized poll task data")
+		}
+		result.PluginTaskData = parsed.TaskData
 	}
 	if pluginState := []byte(parsed.State); pluginState != nil {
 		if len(pluginState) > maxTaskPluginPersistedJSONBytes {
@@ -1479,8 +1487,8 @@ func (a *TaskAdaptor) buildSubmit(c *gin.Context, info *relaycommon.RelayInfo) (
 		fetchContext = pluginruntime.WithFetcher(fetchContext, a.hookFetcher(info.ChannelBaseUrl, info.ChannelSetting.Proxy))
 	}
 	driver := a.submitContext(c, info)
-	if a.plugin.Meta.Key == "xiaolongbao" && c.ContentType() == "multipart/form-data" {
-		files, err := xiaolongbaoFiles(c)
+	if a.plugin.Meta.BinaryUploads() && c.ContentType() == "multipart/form-data" {
+		files, err := orderedUploadFiles(c)
 		if err != nil {
 			return nil, err
 		}
@@ -1541,10 +1549,9 @@ func (a *TaskAdaptor) buildSubmit(c *gin.Context, info *relaycommon.RelayInfo) (
 	if descriptor.RewriteModel != "" {
 		info.UpstreamModelName = descriptor.RewriteModel
 	}
-	if a.plugin.Meta.Key == "xiaolongbao" && len(a.files) != 0 {
-		// Reuse the authenticated model lookup without persisting catalog data in task state.
-		a.assetModel, _ = descriptor.UsageData["assetModel"].(map[string]any)
-		delete(descriptor.UsageData, "assetModel")
+	if descriptor.Uploads != nil && (!a.plugin.Meta.BinaryUploads() || len(a.files) == 0) ||
+		a.plugin.Meta.BinaryUploads() && len(a.files) > 0 && descriptor.Uploads == nil {
+		return nil, errors.New("binary upload plan does not match request files")
 	}
 	a.submit = &descriptor
 	method := strings.ToUpper(strings.TrimSpace(descriptor.Method))
@@ -1615,7 +1622,7 @@ func (a *TaskAdaptor) submitContext(c *gin.Context, info *relaycommon.RelayInfo)
 				}
 			}
 			requestHeaders = ClientRequestHeaders(c.Request.Header)
-			if a.plugin.Meta.Key == "xiaolongbao" {
+			if a.plugin.Meta.BinaryUploads() {
 				files = append(files, a.files...)
 			} else if strings.Contains(c.GetHeader("Content-Type"), "multipart/form-data") {
 				if form, err := common.ParseMultipartFormReusable(c); err == nil {

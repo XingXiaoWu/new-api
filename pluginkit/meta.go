@@ -394,6 +394,18 @@ func (m Meta) PreservesJSONOrder() bool {
 	return slices.Contains(m.RequiredCapabilities, CapabilityJSONOrder)
 }
 
+func (m Meta) BinaryUploads() bool {
+	return slices.Contains(m.RequiredCapabilities, CapabilityBinaryUploads)
+}
+
+func (m Meta) ManagedPolling() bool {
+	return slices.Contains(m.RequiredCapabilities, CapabilityManagedPolling)
+}
+
+func (m Meta) AdminLookup() bool {
+	return slices.Contains(m.RequiredCapabilities, CapabilityAdminLookup)
+}
+
 // JSONTextMember names the member of a hook result (a decoded requestBody, a
 // request descriptor's body) that the host also takes as JSON text, for a
 // plugin that preserves JSON order; it is empty for other plugins.
@@ -585,8 +597,26 @@ func CompilePlugin(source string, options Options) (*LoadedPlugin, error) {
 	engine.key = meta.Key
 	engine.version = meta.Version
 	var requiredHooks []string
+	if !meta.HasTaskPart() && (meta.BinaryUploads() || meta.ManagedPolling() || meta.AdminLookup()) {
+		return nil, fmt.Errorf("plugin %s requires task capabilities without a task part", meta.Key)
+	}
 	if meta.HasTaskPart() {
 		requiredHooks = []string{"buildSubmitRequest", "parseSubmitResponse", "parseTaskResult"}
+		if meta.BinaryUploads() {
+			if meta.PreservesJSONOrder() {
+				return nil, fmt.Errorf("binary uploads require an unordered JSON submit body")
+			}
+			requiredHooks = append(requiredHooks, "parseAssetUpload")
+		}
+		if meta.ManagedPolling() {
+			if meta.FetchMode == "batch" {
+				return nil, fmt.Errorf("managed polling requires per-task queries")
+			}
+			requiredHooks = append(requiredHooks, "pollHints")
+		}
+		if meta.AdminLookup() {
+			requiredHooks = append(requiredHooks, "buildAdminLookup")
+		}
 		if slices.Contains(meta.SubmitResponseTypes, "sse") {
 			if UsesSubmitEventDelta(meta, engine) {
 				requiredHooks = append(requiredHooks, "parseSubmitEventDelta")

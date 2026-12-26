@@ -2421,7 +2421,7 @@ func TestXiaolongbaoGateway(t *testing.T) {
 	require.NoError(t, model.DB.First(&task).Error)
 	assert.Equal(t, task.TaskID, gjson.Get(out.body, "id").String(), out.body)
 	assert.Equal(t, "requires_review", gjson.Get(out.body, "stage").String(), out.body)
-	assert.Equal(t, "requires_review", service.XiaolongbaoPollSchedule(&task).PauseStage)
+	assert.Equal(t, "requires_review", service.PluginPollSchedule(&task).PauseStage)
 	require.Len(t, h.upstream.captured(), 6)
 	poll := func() {
 		require.NoError(t, service.UpdateVideoTasks(t.Context(), task.Platform, map[int][]string{ch.Id: {"upstream-id"}}, map[string]*model.Task{"upstream-id": &task}))

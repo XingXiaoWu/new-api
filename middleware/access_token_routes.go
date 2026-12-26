@@ -193,9 +193,9 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"DELETE /api/system-info/instances/:node_name": accessTokenScopeRule("ops:write"),
 
 	// router/api-router.go: /api/plugin/task
-	"GET /api/plugin/task/xiaolongbao/:channel_id/models/:id":       accessTokenSessionRule,
-	"GET /api/plugin/task/xiaolongbao/:channel_id/models/:id/quote": accessTokenSessionRule,
-	"GET /api/plugin/task/xiaolongbao/:channel_id/balance":          accessTokenSessionRule,
+	"GET /api/plugin/task/:key/:channel_id/models/:id":       accessTokenSessionRule,
+	"GET /api/plugin/task/:key/:channel_id/models/:id/quote": accessTokenSessionRule,
+	"GET /api/plugin/task/:key/:channel_id/balance":          accessTokenSessionRule,
 
 	"GET /api/plugin/task":                           accessTokenScopeRule("plugin:read"),
 	"POST /api/plugin/task":                          accessTokenScopeRule("plugin:write"),

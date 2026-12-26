@@ -9,7 +9,8 @@ export const meta = {
     en: "Xiaolongbao asynchronous image and video generation",
     zh: "小笼包异步图片与视频生成",
   },
-  version: "1.2.1",
+  version: "1.3.0",
+  requiredCapabilities: ["binary-uploads@1", "managed-polling@1", "admin-lookup@1"],
   author: { name: "QuantumNous" },
   fetchMode: "per_task",
   upstreams: ["vendor"],
@@ -312,43 +313,119 @@ function lookup(ctx, path) {
   return plainObject(value.data) || value;
 }
 
+export function buildAdminLookup({ operation, id, query }) {
+  const keys = Object.keys(query);
+  if (operation !== "quote" && keys.length) throw new Error("Unexpected query");
+  if (operation === "balance") {
+    return { path: "/v1/balance", fields: "available_credits permanent_credits limited_credits limited_credits_expires_at".split(" ") };
+  }
+  if (!modelUUID.test(id)) throw new Error("Invalid model ID");
+  const path = "/v1/models/" + id;
+  if (operation === "model") {
+    return { path, fields: "id type name group modes capabilities assets sizes resolutions aspect_ratios max_reference_images default_resolution quote prices credit_price resolution_prices".split(" ") };
+  }
+  if (operation !== "quote") throw new Error("Invalid operation");
+  const params = keys.sort().map((name) => {
+    const values = query[name];
+    if (!["mode", "resolution", "seconds", "reference_seconds"].includes(name) || values.length !== 1 || !values[0] || values[0].length > 128) throw new Error("Invalid quote query");
+    return name + "=" + encodeURIComponent(values[0]);
+  });
+  return {
+    path: path + "/quote" + (params.length ? "?" + params.join("&") : ""),
+    fields: "model id name calculation type mode resolution seconds reference_seconds credits_per_request min_credits max_credits bills_reference_seconds charged note".split(" "),
+  };
+}
+
+export function parseAssetUpload({ status, body }) {
+  if (status !== 201 || !plainObject(body) || body.error != null || typeof body.id !== "string") throw new Error("Invalid asset receipt");
+  const expiry = body.expires_at;
+  const timestamp = typeof expiry === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(expiry);
+  const expiresAt = Number.isSafeInteger(expiry) ? expiry * 1000 : timestamp ? Date.parse(expiry) : NaN;
+  if (!Number.isSafeInteger(expiresAt) || expiresAt <= Date.now()) throw new Error("Invalid asset expiry");
+  return { id: body.id, expiresAt };
+}
+
+function assetRules(assets) {
+  if (assets == null) return null;
+  if (plainObject(assets)) return assets;
+  if (!Array.isArray(assets)) throw new Error("Invalid model asset rules");
+  const rules = {};
+  for (const entry of assets) {
+    const type = typeof entry === "string" ? entry : entry?.type;
+    if (!["image", "video", "audio"].includes(type)) throw new Error("Invalid model asset type");
+    rules[type] = typeof entry === "string" ? true : entry;
+  }
+  return rules;
+}
+
+function checkCount(count, min, max) {
+  if (min != null && (!Number.isInteger(min) || min < 0 || count < min)) throw new Error("Invalid asset count");
+  if (max != null && (!Number.isInteger(max) || count > max)) throw new Error("Invalid asset count");
+}
+
 function validateAssets(body, files, kind, detail, spec) {
   const frameMode = body.mode === "first_frame" || body.mode === "first_last_frame";
   const counts = { image: 0, video: 0, audio: 0 };
   const total = files.length || body.asset_ids?.length || 0;
+  if ((body.mode === "text") !== (total === 0) || body.mode === "frames") throw new Error("asset_ids or files must match mode");
+  checkCount(total, 0, 50);
+  if (kind === "image" && detail.max_reference_images != null && total > detail.max_reference_images) throw new Error("Too many reference images");
   const caps = spec.capabilities || {};
-  const limits = spec.assets || caps.assets || {};
-  if ((body.mode === "text") !== (total === 0)) throw new Error("asset_ids or files must match mode");
-  if (total > 50 || total > (caps.max_assets ?? limits.max_count ?? 50) || total < (caps.min_assets ?? limits.min_count ?? 0)) throw new Error("Invalid asset count");
-  if (kind === "image" && total > detail.max_reference_images) throw new Error("Too many reference images");
+  const limits = assetRules(spec.assets || caps.assets) || {};
   const imageRule = limits.image ?? limits.images;
   const optionalLast = (imageRule?.min_count ?? imageRule?.min ?? caps.min_reference_images) === 1;
   if (body.mode === "first_frame" && total !== 1) throw new Error("First frame requires one image");
   if (body.mode === "first_last_frame" && total !== 2 && !(optionalLast && total === 1)) throw new Error("First and last frames require two images");
-  for (const file of files) {
-    const mime = trimmed(file.mimeType).toLowerCase();
-    const [type, format] = mime.split("/");
+  const items = files.map((file) => {
+    const mime = file.mimeType;
     if (!/^(image\/(png|jpeg|webp|gif)|video\/(mp4|quicktime|webm)|audio\/(mpeg|wav|mp4|aac|ogg|flac|webm))$/.test(mime)) throw new Error("Unsupported reference format");
+    const type = mime.split("/")[0];
     if (type !== "image" && (kind === "image" || frameMode)) throw new Error("Image assets required");
     if (!(file.size > 0 && file.size <= (type === "image" ? 25 : 30) * 1048576)) throw new Error("Invalid reference file size");
-    const rule = limits[type] ?? limits[type + "s"];
-    const formats = rule?.formats ?? caps[type + "_formats"];
-    const extension = { "image/jpeg": "jpg", "video/quicktime": "mov", "audio/mpeg": "mp3", "audio/mp4": "m4a" }[mime];
-    if (Array.isArray(formats) && !formats.some((item) => {
-      const name = trimmed(item).toLowerCase();
-      return name === mime || name === format || name === extension;
-    })) throw new Error("Unsupported model asset format");
     counts[type]++;
-  }
-  // An existing ID carries no media metadata. Per-file checks for it belong to the account-bound upstream.
-  for (const type of Object.keys(counts)) {
-    const rule = limits[type] ?? limits[type + "s"];
-    const max = rule?.max_count ?? rule?.max ?? caps["max_" + type + "s"] ?? limits["max_" + type + "s"];
-    const min = rule?.min_count ?? rule?.min ?? caps["min_" + type + "s"];
-    const count = kind === "image" || frameMode ? (type === "image" ? total : 0) : counts[type];
-    if (count > max || (count && (rule === false || rule?.enabled === false)) || ((files.length || !total) && count < min)) throw new Error("Invalid " + type + " count");
-  }
+    return { fileRef: file.ref, path: "/v1/assets?type=" + encodeURIComponent(mime) };
+  });
   if (body.reference_seconds && (!total || frameMode || (files.length && !counts.video) || body.reference_seconds > (limits.video?.max_seconds ?? limits.videos?.max_seconds ?? caps.max_reference_seconds))) throw new Error("Invalid reference_seconds");
+  // An existing ID carries no media metadata. Its bytes are checked by the account-bound upstream.
+  if (!files.length && (kind === "image" || frameMode)) counts.image = total;
+  for (const layer of [detail, detail.capabilities, spec, caps]) {
+    if (!layer) continue;
+    checkCount(total, layer.min_assets, layer.max_assets);
+    const rules = assetRules(layer.assets);
+    checkCount(total, rules?.min_count, rules?.max_count);
+    const typed = Array.isArray(layer.assets) || (rules && Object.keys(counts).some((type) => type in rules || type + "s" in rules));
+    if (layer.allow_mixed === false && Object.values(counts).filter(Boolean).length > 1) throw new Error("Mixed assets not supported");
+    if (!files.length && total && !frameMode && kind !== "image") continue;
+    for (const type of Object.keys(counts)) {
+      const count = counts[type];
+      const rule = rules?.[type] ?? rules?.[type + "s"];
+      for (const key of [type + "s", "reference_" + type + "s"]) checkCount(count, layer["min_" + key], layer["max_" + key]);
+      checkCount(count, rules?.["min_" + type + "s"], rules?.["max_" + type + "s"]);
+      checkCount(count, rule?.min_count, rule?.max_count);
+      checkCount(count, rule?.min, typeof rule === "number" ? rule : rule?.max);
+      if (rule?.required && !count) throw new Error("Missing required asset");
+      if (!count) continue;
+      if (layer["supports_" + type] === false || (layer.asset_types && !layer.asset_types.includes(type)) ||
+          (typed && rule == null) || rule === false || rule?.enabled === false) throw new Error("Unsupported asset type");
+      for (let i = 0; i < files.length; i++) {
+        const mime = files[i].mimeType;
+        if (!mime.startsWith(type + "/")) continue;
+        const extension = { "image/jpeg": "jpg", "video/quicktime": "mov", "audio/mpeg": "mp3", "audio/mp4": "m4a" }[mime];
+        for (const formats of [rule?.formats, rule?.mime_types, layer[type + "_formats"]]) {
+          if (formats != null && (!Array.isArray(formats) || !formats.some((item) => {
+            const name = trimmed(item).toLowerCase().replace(/^\./, "");
+            return name === mime || name === mime.split("/")[1] || name === extension;
+          }))) throw new Error("Unsupported model asset format");
+        }
+        if (files[i].size > rule?.max_size_mb * 1048576) throw new Error("Asset too large");
+        if (type === "image") continue;
+        const item = items[i];
+        if (rule?.min_duration_seconds != null) item.minDurationSeconds = Math.max(item.minDurationSeconds ?? 0, rule.min_duration_seconds);
+        if (rule?.max_duration_seconds != null) item.maxDurationSeconds = Math.min(item.maxDurationSeconds ?? Infinity, rule.max_duration_seconds);
+      }
+    }
+  }
+  return items.length ? { idField: "asset_ids", items } : undefined;
 }
 
 export function buildSubmitRequest(ctx) {
@@ -358,6 +435,7 @@ export function buildSubmitRequest(ctx) {
   if (body.asset_count !== undefined && body.asset_count !== files.length) throw new Error("asset files changed after decoding");
   const normalized = kind === "image" ? normalizeImageBody(body, ctx.model, files) : normalizeVideoBody(body, ctx.model, files);
   const model = resolveModelID(ctx, kind, normalized.mode);
+  if (model === "." || model === ".." || /[\\/?#%]/.test(model)) throw new Error("Invalid model ID");
   normalized.model = model;
   const path = "/v1/models/" + encodeURIComponent(model);
   const detail = lookup(ctx, path);
@@ -365,7 +443,7 @@ export function buildSubmitRequest(ctx) {
   const mode = detail.modes.find((item) => (typeof item === "string" ? item : item?.id) === normalized.mode);
   if (!mode) throw new Error("Unsupported Xiaolongbao " + kind + " mode");
   const spec = plainObject(mode) || {};
-  validateAssets(normalized, files, kind, detail, spec);
+  const uploads = validateAssets(normalized, files, kind, detail, spec);
   for (const key of ["resolution", "aspect_ratio", "size"]) {
     const options = spec[key + "s"] || spec.capabilities?.[key + "s"] || detail[key + "s"];
     if (normalized[key] !== undefined && typeof normalized[key] !== "string") throw new Error("Unsupported " + key);
@@ -389,7 +467,6 @@ export function buildSubmitRequest(ctx) {
   const balance = lookup(ctx, "/v1/balance");
   if (!Number.isFinite(balance.available_credits) || balance.available_credits < credits) throw new Error("Insufficient upstream credits");
   const usageData = { quote_credits: credits, billsReference: quote.bills_reference_seconds === true };
-  if (files.length) usageData.assetModel = detail;
   if (kind === "video") usageData.seconds = normalized.seconds;
   if (usageData.billsReference && normalized.reference_seconds) usageData.reference_seconds = normalized.reference_seconds;
   delete normalized.reference_seconds;
@@ -404,6 +481,7 @@ export function buildSubmitRequest(ctx) {
     method: "POST",
     headers: headers,
     body: normalized,
+    uploads,
     usageData,
     action: ctx.action,
     rewriteModel: model,
@@ -415,7 +493,7 @@ export function parseSubmitResponse(ctx, resp) {
   const taskId = trimmed(body.id || body.task_id);
   if (!taskId) throw new Error(body.error ? taskError(ctx, body) : "task_id is empty");
   const parsed = parseTaskResult(ctx, body.status || body.stage || body.error ? body : { ...body, status: "submitted" }, resp);
-  const taskData = ctx.files?.length && !body.status && !body.stage && !body.error ? { id: taskId } : { status: parsed.status, stage: parsed.state.review ? "requires_review" : undefined };
+  const taskData = ctx.files?.length && !body.status && !body.stage && !body.error ? { id: taskId } : { status: parsed.status, stage: parsed.state.pauseStage || undefined };
   const result = { taskId, taskData, state: parsed.state };
   if (parsed.status === "FAILURE") {
     result.immediate = { status: "FAILURE", reason: parsed.reason, progress: "100%" };
@@ -481,6 +559,13 @@ function taskError(ctx, value) {
   return message && !(ctx.apiKey && message.includes(ctx.apiKey)) ? message.slice(0, 512) : "task failed";
 }
 
+export function pollHints(state, body) {
+  // Also resume tasks persisted before 1.3.0 without submitting them again.
+  const pauseStage = state?.pauseStage || (state?.review ? "requires_review" : "");
+  const delaySeconds = Math.min(86400, Math.max(5, Math.ceil(Number(body?.poll_after_seconds) || 0)));
+  return { pauseStage, delaySeconds };
+}
+
 export function parseTaskResult(ctx, body, response) {
   const value = plainObject(body) || {};
   const terminal = trimmed(value.status).toLowerCase();
@@ -523,10 +608,14 @@ export function parseTaskResult(ctx, body, response) {
   const retry = trimmed(headers[Object.keys(headers).find((key) => key.toLowerCase() === "retry-after")]);
   const now = Date.now();
   const delay = /^\d+$/.test(retry) ? Number(retry) : (Date.parse(retry) - now) / 1000;
-  const seconds = Math.max(5, Number(value.poll_after_seconds) || 0, delay || 0);
-  const state = { review: raw === "requires_review" && status === "QUEUED", nextPollAt: now + Math.ceil(Math.min(86400, seconds) * 1000) };
+  const seconds = Math.max(pollHints(null, value).delaySeconds, delay || 0);
+  const pauseStage = raw === "requires_review" && status === "QUEUED" ? raw : "";
+  const state = { pauseStage, nextPollAt: now + Math.ceil(Math.min(86400, seconds) * 1000) };
   if (ctx.usageData || ctx.state?.usage) state.usage = ctx.usageData || ctx.state.usage;
-  const result = { status, state };
+  const taskData = {};
+  if (pauseStage) taskData.stage = pauseStage;
+  if (Array.isArray(value.images)) taskData.images = value.images.map((image, index) => ({ index: imageIndex(image, index) }));
+  const result = { status, state, taskData };
   if (value.progress !== undefined) {
     const progress = Number(String(value.progress).replace("%", ""));
     if (Number.isFinite(progress) && progress >= 0 && progress <= 100) result.progress = progress + "%";

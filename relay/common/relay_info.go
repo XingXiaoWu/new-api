@@ -1142,6 +1142,7 @@ func (t *TaskSubmitReq) UnmarshalMetadata(v any) error {
 }
 
 type TaskInfo struct {
+	PluginTaskData   json.RawMessage `json:"-"`
 	Code             int             `json:"code"`
 	TaskID           string          `json:"task_id"`
 	Status           string          `json:"status"`

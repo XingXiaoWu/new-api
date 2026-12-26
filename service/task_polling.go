@@ -17,6 +17,7 @@ import (
 	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -113,7 +114,7 @@ func sweepTimedOutTasks(ctx context.Context) {
 	timedOutCount := 0
 
 	for _, task := range tasks {
-		if schedule := XiaolongbaoPollSchedule(task); schedule.PauseStage != "" {
+		if schedule := PluginPollSchedule(task); schedule.PauseStage != "" {
 			continue
 		}
 		isLegacy := task.SubmitTime > 0 && task.SubmitTime < model.TaskRefundLegacyCutoff
@@ -578,7 +579,13 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 	if privateData.Key != "" {
 		key = privateData.Key
 	}
-	schedule := XiaolongbaoPollSchedule(task)
+	var plugin *jsplugin.LoadedPlugin
+	if pinned, ok := adaptor.(interface{ TaskPlugin() *jsplugin.LoadedPlugin }); ok {
+		plugin = pinned.TaskPlugin()
+	} else {
+		plugin, _ = jsplugin.DefaultRegistry.GetIgnoringMasterSwitch(string(task.Platform))
+	}
+	schedule := pluginPollSchedule(task, plugin)
 	if schedule.BlockedKey != "" && schedule.BlockedKey == fmt.Sprintf("%x", common.Sha256Raw([]byte(key))) {
 		return nil
 	}
@@ -597,7 +604,7 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 	}
 
 	logBody := responseBody
-	if task.Platform == "xiaolongbao" {
+	if schedule.Managed {
 		logBody = nil
 		blocked := resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden
 		if blocked || resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode >= 500 && resp.Header.Get("Retry-After") != "") {
@@ -613,17 +620,16 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 				state["blockedKey"] = fmt.Sprintf("%x", common.Sha256Raw([]byte(key)))
 				logger.LogWarn(ctx, common.LogText("task poll auth failure channel_id=%d task=%s http=%d", ch.Id, task.TaskID, resp.StatusCode))
 			} else {
-				var hint struct {
-					Seconds int `json:"poll_after_seconds"`
-				}
-				_ = common.Unmarshal(responseBody, &hint)
+				var body any
+				_ = common.Unmarshal(responseBody, &body)
+				hint := schedule.hints(ctx, state, body)
 				retry := resp.Header.Get("Retry-After")
 				when, parseErr := http.ParseTime(retry)
 				if parseErr != nil {
 					seconds, _ := strconv.Atoi(retry)
 					when = time.Now().Add(time.Duration(min(86400, max(5, seconds))) * time.Second)
 				}
-				minimum := time.Now().Add(time.Duration(min(86400, max(5, hint.Seconds))) * time.Second)
+				minimum := time.Now().Add(time.Duration(min(86400, max(5, hint.DelaySeconds))) * time.Second)
 				state["nextPollAt"] = max(when.UnixMilli(), minimum.UnixMilli())
 			}
 			task.PrivateData.PluginState, _ = common.Marshal(state)
@@ -648,7 +654,7 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 	taskResult := &relaycommon.TaskInfo{}
 	// try parse as New API response format
 	var responseItems taskdto.TaskResponse[model.Task]
-	if err = common.Unmarshal(responseBody, &responseItems); task.Platform != "xiaolongbao" && err == nil && responseItems.IsSuccess() {
+	if !schedule.Managed && common.Unmarshal(responseBody, &responseItems) == nil && responseItems.IsSuccess() {
 		logger.LogDebug(ctx, "updateVideoSingleTask parsed as new api response format: %+v", responseItems)
 		t := responseItems.Data
 		taskResult.TaskID = t.TaskID
@@ -661,7 +667,7 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassHookError, resp.StatusCode, err.Error())
 	}
 
-	if task.Platform != "xiaolongbao" {
+	if !schedule.Managed {
 		logger.LogDebug(ctx, "updateVideoSingleTask taskResult: %+v", taskResult)
 	}
 
@@ -673,19 +679,9 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassUnrecognized, resp.StatusCode, unrecognizedPollDetail(taskResult.Reason, logBody))
 	}
 
-	if task.Platform == "xiaolongbao" {
-		// Retain only artifact indices, never upstream links or accounting details.
-		var data struct {
-			Images []struct {
-				Index *int `json:"index,omitempty"`
-			} `json:"images,omitempty"`
-			Stage string `json:"stage,omitempty"`
-		}
-		_ = common.Unmarshal(responseBody, &data)
-		if data.Stage != "requires_review" || parsedStatus != model.TaskStatusQueued {
-			data.Stage = ""
-		}
-		task.Data, _ = common.Marshal(data)
+	if schedule.Managed {
+		// Never fall back to storing private upstream content if the hook omitted taskData.
+		task.Data = taskResult.PluginTaskData
 	} else {
 		task.Data = redactVideoResponseBody(responseBody)
 	}
@@ -991,24 +987,52 @@ func failTasksFromPoll(ctx context.Context, adaptor TaskPollingAdaptor, tasks []
 	return firstErr
 }
 
-type XiaolongbaoSchedule struct {
-	PauseStage string    `json:"-"`
+type PollSchedule struct {
+	Managed    bool      `json:"-"`
+	PauseStage string    `json:"pauseStage"`
 	Next       time.Time `json:"-"`
-	Review     bool      `json:"review"`
 	NextPollAt int64     `json:"nextPollAt"`
 	BlockedKey string    `json:"blockedKey"`
+	plugin     *jsplugin.LoadedPlugin
 }
 
-// XiaolongbaoPollSchedule reads the durable deadline shared by interactive and background polls.
-func XiaolongbaoPollSchedule(task *model.Task) XiaolongbaoSchedule {
-	var state XiaolongbaoSchedule
-	if task.Platform != "xiaolongbao" || common.Unmarshal(task.PrivateData.PluginState, &state) != nil {
-		return XiaolongbaoSchedule{}
+type pluginPollHints struct {
+	PauseStage   string `json:"pauseStage"`
+	DelaySeconds int    `json:"delaySeconds"`
+}
+
+func (s PollSchedule) hints(ctx context.Context, state, body any) pluginPollHints {
+	var hints pluginPollHints
+	if err := s.plugin.Engine.CallInto(ctx, &hints, "pollHints", state, body); err != nil {
+		return pluginPollHints{}
+	}
+	return hints
+}
+
+// PluginPollSchedule reads the durable deadline shared by interactive and background polls.
+func PluginPollSchedule(task *model.Task) PollSchedule {
+	plugin, _ := jsplugin.DefaultRegistry.GetIgnoringMasterSwitch(string(task.Platform))
+	return pluginPollSchedule(task, plugin)
+}
+
+func pluginPollSchedule(task *model.Task, plugin *jsplugin.LoadedPlugin) PollSchedule {
+	if plugin == nil || !plugin.Meta.ManagedPolling() {
+		return PollSchedule{}
+	}
+	state := PollSchedule{Managed: true, plugin: plugin}
+	if common.Unmarshal(task.PrivateData.PluginState, &state) != nil {
+		return PollSchedule{Managed: true, plugin: plugin}
 	}
 	if state.BlockedKey != "" {
 		state.PauseStage = "authorization_required"
-	} else if state.Review {
-		state.PauseStage = "requires_review"
+	} else if state.PauseStage == "" {
+		// Older task states need not contain a normalized pause stage.
+		var raw map[string]any
+		if common.Unmarshal(task.PrivateData.PluginState, &raw) == nil {
+			if _, present := raw["pauseStage"]; !present {
+				state.PauseStage = state.hints(context.Background(), raw, nil).PauseStage
+			}
+		}
 	}
 	state.Next = time.UnixMilli(state.NextPollAt)
 	return state

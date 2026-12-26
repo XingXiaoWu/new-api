@@ -1168,6 +1168,21 @@ func TestCompileInterruptsLongRunningInitialization(t *testing.T) {
 	assert.Contains(t, err.Error(), "initialization timed out")
 }
 
+func TestChannelEndpoint(t *testing.T) {
+	const base = "https://media.example/developer/"
+	endpoint, err := ChannelEndpoint(base, "/assets?type=image%2Fpng")
+	require.NoError(t, err)
+	assert.Equal(t, base+"assets?type=image%2Fpng", endpoint)
+	for _, path := range []string{"https://other.example/assets", "//other.example/assets", "/../assets", "/%2e%2e/assets", "/%252e%252e/assets", `/a\b`, "/path#fragment"} {
+		_, err := ChannelEndpoint(base, path)
+		assert.Error(t, err, path)
+	}
+	for _, invalid := range []string{"http://media.example", "https://user@media.example", "https://media.example?path=", "https://media.example#fragment"} {
+		_, err := ChannelEndpoint(invalid, "/assets")
+		assert.Error(t, err, invalid)
+	}
+}
+
 func TestValidateRequestURL(t *testing.T) {
 	t.Parallel()
 	tests := []struct {

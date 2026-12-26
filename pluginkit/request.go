@@ -9,6 +9,26 @@ import (
 	"golang.org/x/net/http/httpguts"
 )
 
+// ChannelEndpoint resolves a relative operation under the configured channel
+// path, never using allowedHosts. Only local test servers may use plain HTTP.
+func ChannelEndpoint(baseURL, operation string) (string, error) {
+	base, err := url.Parse(baseURL)
+	if err != nil || base.Hostname() == "" || base.User != nil || base.RawQuery != "" || base.ForceQuery || base.Fragment != "" ||
+		(base.Scheme != "https" && !(base.Scheme == "http" && net.ParseIP(base.Hostname()).IsLoopback())) {
+		return "", fmt.Errorf("invalid channel base URL")
+	}
+	path, err := url.ParseRequestURI(operation)
+	if err != nil || !strings.HasPrefix(operation, "/") || strings.Contains(operation, "#") || strings.Contains(path.Path, "//") || strings.ContainsAny(path.Path, "\\%") {
+		return "", fmt.Errorf("invalid channel operation")
+	}
+	for segment := range strings.SplitSeq(path.Path, "/") {
+		if segment == "." || segment == ".." {
+			return "", fmt.Errorf("invalid channel operation")
+		}
+	}
+	return strings.TrimRight(baseURL, "/") + operation, nil
+}
+
 // ValidateRequestURL prevents plugins from directing a channel credential to
 // hosts other than the configured base URL or an administrator-approved host.
 func ValidateRequestURL(requestURL, baseURL string, allowedHosts []string) error {

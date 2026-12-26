@@ -881,6 +881,50 @@ func TestDeleteActiveTaskPluginPromotesEnabledVersionInRuntime(t *testing.T) {
 	assert.False(t, hasSyncError)
 }
 
+func TestUploadTaskPluginStandaloneMediaVersions(t *testing.T) {
+	setupTaskPluginControllerTest(t)
+	const key = "standalone-media"
+	original := jsplugin.DefaultRegistry
+	jsplugin.DefaultRegistry = jsplugin.NewRegistry()
+	t.Cleanup(func() { jsplugin.DefaultRegistry = original })
+	cleanupTaskPluginControllerRuntime(t, key)
+	source, err := plugins.Source("xiaolongbao")
+	require.NoError(t, err)
+	source = strings.Replace(source, `key: "xiaolongbao"`, `key: "standalone-media"`, 1)
+	factory, err := jsplugin.DefaultRegistry.RegisterFactory(source, jsplugin.Options{})
+	require.NoError(t, err)
+	legacy := taskPluginControllerTestSource(key, "1.2.1")
+	rejected := postTaskPluginUpload(t, map[string]any{"source": legacy, "enabled": true})
+	require.Contains(t, rejected.Body.String(), "binary-uploads@1")
+	require.NoError(t, model.SaveTaskPlugin(&model.TaskPlugin{Key: key, APIVersion: 1, Version: "1.2.1", Source: model.LongText(legacy), SourceHash: "legacy", Enabled: true}))
+	require.NoError(t, SyncTaskPluginsOnceContext(t.Context()))
+	serving, ok := jsplugin.DefaultRegistry.Get(key)
+	require.True(t, ok)
+	require.Same(t, factory, serving)
+	updated := strings.NewReplacer(`version: "1.3.0"`, `version: "1.3.1"`, `"/v1/balance"`, `"/v2/credits"`).Replace(source)
+	for _, script := range []string{source, updated} {
+		response := postTaskPluginUpload(t, map[string]any{"source": script, "enabled": true})
+		require.Contains(t, response.Body.String(), `"success":true`)
+	}
+	for _, tc := range []struct{ version, path string }{{"1.3.1", "/v2/credits"}, {"1.3.0", "/v1/balance"}} {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Params = gin.Params{{Key: "key", Value: key}}
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/plugin/task/"+key+"/activate", strings.NewReader(`{"version":"`+tc.version+`"}`))
+		c.Request.Header.Set("Content-Type", "application/json")
+		ActivateTaskPlugin(c)
+		require.Contains(t, recorder.Body.String(), `"success":true`)
+		plugin, ok := jsplugin.DefaultRegistry.Get(key)
+		require.True(t, ok)
+		require.NotSame(t, factory, plugin)
+		var lookup struct {
+			Path string `json:"path"`
+		}
+		require.NoError(t, plugin.Engine.CallInto(t.Context(), &lookup, "buildAdminLookup", map[string]any{"operation": "balance", "query": map[string]any{}}))
+		assert.Equal(t, tc.path, lookup.Path)
+	}
+}
+
 func TestUploadTaskPluginRefreshesRuntimeSyncState(t *testing.T) {
 	setupTaskPluginControllerTest(t)
 	key := "upload-sync-probe"

@@ -15,6 +15,8 @@ import (
 	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/plugins"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/bytedance/gopkg/util/gopool"
@@ -1232,7 +1234,15 @@ func TestXiaolongbaoPollResumesSameTaskAfterKeyChange(t *testing.T) {
 	truncate(t)
 	ch := &model.Channel{Id: 511, Type: constant.ChannelTypeTaskPlugin, Key: "expired-test-key", Status: common.ChannelStatusEnabled}
 	task := makeTask(511, ch.Id, 4000, 511, BillingSourceWallet, 0)
-	task.Platform = "xiaolongbao"
+	registry := jsplugin.DefaultRegistry
+	jsplugin.DefaultRegistry = jsplugin.NewRegistry()
+	t.Cleanup(func() { jsplugin.DefaultRegistry = registry })
+	source, err := plugins.Source("xiaolongbao")
+	require.NoError(t, err)
+	source = strings.Replace(source, `key: "xiaolongbao"`, `key: "independent-media"`, 1)
+	_, err = jsplugin.DefaultRegistry.RegisterFactory(source, jsplugin.Options{Key: "independent-media"})
+	require.NoError(t, err)
+	task.Platform = "independent-media"
 	task.PrivateData.UpstreamTaskID = "original-task"
 	task.PrivateData.PluginState = []byte(`{"usage":{"seconds":5}}`)
 	require.NoError(t, model.DB.Create(task).Error)
@@ -1241,7 +1251,7 @@ func TestXiaolongbaoPollResumesSameTaskAfterKeyChange(t *testing.T) {
 	require.NoError(t, updateVideoSingleTask(t.Context(), adaptor, ch, "original-task", tasks))
 	var saved model.Task
 	require.NoError(t, model.DB.First(&saved, task.ID).Error)
-	assert.Equal(t, "authorization_required", XiaolongbaoPollSchedule(&saved).PauseStage)
+	assert.Equal(t, "authorization_required", PluginPollSchedule(&saved).PauseStage)
 	assert.NotContains(t, string(saved.PrivateData.PluginState), ch.Key)
 	assert.Contains(t, string(saved.PrivateData.PluginState), `"seconds":5`)
 	assert.Zero(t, saved.PrivateData.PollFailures)
@@ -1250,12 +1260,12 @@ func TestXiaolongbaoPollResumesSameTaskAfterKeyChange(t *testing.T) {
 	adaptor.statusCode = http.StatusOK
 	adaptor.parse = &relaycommon.TaskInfo{Status: model.TaskStatusQueued, PluginState: []byte(`{"review":true}`)}
 	require.NoError(t, updateVideoSingleTask(t.Context(), adaptor, ch, "original-task", tasks))
-	assert.Equal(t, "authorization_required", XiaolongbaoPollSchedule(&saved).PauseStage)
+	assert.Equal(t, "authorization_required", PluginPollSchedule(&saved).PauseStage)
 	ch.Key = "replacement-test-key"
 	require.NoError(t, updateVideoSingleTask(t.Context(), adaptor, ch, "original-task", tasks))
 	var resumed model.Task
 	require.NoError(t, model.DB.First(&resumed, task.ID).Error)
-	assert.Equal(t, "requires_review", XiaolongbaoPollSchedule(&resumed).PauseStage)
+	assert.Equal(t, "requires_review", PluginPollSchedule(&resumed).PauseStage)
 	assert.Equal(t, "original-task", resumed.GetUpstreamTaskID())
 	assert.Equal(t, 4000, resumed.Quota)
 
@@ -1266,8 +1276,8 @@ func TestXiaolongbaoPollResumesSameTaskAfterKeyChange(t *testing.T) {
 	require.NoError(t, updateVideoSingleTask(t.Context(), adaptor, ch, "original-task", tasks))
 	var limited model.Task
 	require.NoError(t, model.DB.First(&limited, task.ID).Error)
-	assert.GreaterOrEqual(t, XiaolongbaoPollSchedule(&limited).Next.UnixMilli(), before.Add(90*time.Second).UnixMilli())
-	assert.Equal(t, "requires_review", XiaolongbaoPollSchedule(&limited).PauseStage)
+	assert.GreaterOrEqual(t, PluginPollSchedule(&limited).Next.UnixMilli(), before.Add(90*time.Second).UnixMilli())
+	assert.Equal(t, "requires_review", PluginPollSchedule(&limited).PauseStage)
 	assert.Zero(t, limited.PrivateData.PollFailures)
 	assert.Equal(t, 4000, limited.Quota)
 }

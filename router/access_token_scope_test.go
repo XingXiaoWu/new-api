@@ -294,6 +294,23 @@ func TestXiaolongbaoLookupsRequireRootSession(t *testing.T) {
 	require.NoError(t, err)
 	bundle, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "lookup-test")
 	require.NoError(t, err)
+	foreign := model.Channel{Type: constant.ChannelTypeTaskPlugin, BaseURL: &upstream.URL, Key: "other-key", Status: common.ChannelStatusEnabled}
+	foreign.SetSetting(dto.ChannelSettings{TaskPluginKey: "other-plugin"})
+	require.NoError(t, model.DB.Create(&foreign).Error)
+	prefix := "xiaolongbao/" + strconv.Itoa(channel.Id) + "/"
+	for path, status := range map[string]int{
+		prefix + detail + "/quote?seconds=5&seconds=6":            http.StatusBadRequest,
+		prefix + "balance?extra=1":                                http.StatusBadRequest,
+		prefix + "models/invalid":                                 http.StatusBadRequest,
+		"xiaolongbao/" + strconv.Itoa(foreign.Id) + "/balance":    http.StatusNotFound,
+		"unknown-plugin/" + strconv.Itoa(channel.Id) + "/balance": http.StatusNotFound,
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/api/plugin/task/"+path, nil)
+		req.Header.Set("Authorization", "Bearer "+bundle.AccessToken)
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		assert.Equal(t, status, rec.Code, path)
+	}
 	for path, want := range map[string]string{detail: `"name":"Model"`, detail + "/quote?seconds=5": `"credits_per_request":5`, "balance": `"available_credits":100`} {
 		req := httptest.NewRequest(http.MethodGet, "/api/plugin/task/xiaolongbao/"+strconv.Itoa(channel.Id)+"/"+path, nil)
 		req.Header.Set("Authorization", "Bearer "+adminSession.AccessToken)

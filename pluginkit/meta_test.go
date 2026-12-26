@@ -674,6 +674,13 @@ func TestSubmitResponseTypesContract(t *testing.T) {
 		{"SSE snapshot and delta hooks", `submitResponseTypes:["sse"],`, `export function parseSubmitEvent(){return {state:null,done:true};}
 export function parseSubmitEventDelta(){return {changes:[],state:null,done:true};}`, true},
 		{"delta requires SSE", `requiredCapabilities:["submit-sse-delta@1"],`, "", false},
+		{"media hooks", `requiredCapabilities:["binary-uploads@1","managed-polling@1","admin-lookup@1"],`, `export function parseAssetUpload(){return {id:"file"};}
+export function pollHints(){return {};}
+export function buildAdminLookup(){return {path:"/balance",fields:["balance"]};}`, true},
+		{"binary uploads missing parser", `requiredCapabilities:["binary-uploads@1"],`, "", false},
+		{"polling missing hints", `requiredCapabilities:["managed-polling@1"],`, "", false},
+		{"admin lookup missing builder", `requiredCapabilities:["admin-lookup@1"],`, "", false},
+		{"binary uploads incompatible with ordered JSON", `requiredCapabilities:["binary-uploads@1","json-order@1"],`, `export function parseAssetUpload(){return {id:"file"};}`, false},
 		{"unsupported capability version", `requiredCapabilities:["json-clone@2"],`, "", false},
 		{"duplicate capability", `requiredCapabilities:["json-clone@1","json-clone@1"],`, "", false},
 		{"null capabilities", `requiredCapabilities:null,`, "", false},

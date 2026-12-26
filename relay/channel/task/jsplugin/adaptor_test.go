@@ -3035,7 +3035,10 @@ func TestXiaolongbaoMultipartLifecycle(t *testing.T) {
 	const id = "07808a0f-c8ad-4e2e-8423-d7add3a9db2f"
 	source, err := plugins.Source("xiaolongbao")
 	require.NoError(t, err)
-	plugin, err := pluginruntime.NewRegistry().RegisterFactory(source, pluginruntime.Options{Key: "xiaolongbao"})
+	previous := pluginruntime.DefaultRegistry
+	pluginruntime.DefaultRegistry = pluginruntime.NewRegistry()
+	t.Cleanup(func() { pluginruntime.DefaultRegistry = previous })
+	plugin, err := pluginruntime.DefaultRegistry.RegisterFactory(source, pluginruntime.Options{Key: "xiaolongbao"})
 	require.NoError(t, err)
 	for _, tc := range []struct {
 		name, mode string
@@ -3166,7 +3169,7 @@ func TestXiaolongbaoMultipartLifecycle(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, "QUEUED", result.Status)
 			task.PrivateData.PluginState = result.PluginState
-			schedule := service.XiaolongbaoPollSchedule(task)
+			schedule := service.PluginPollSchedule(task)
 			assert.Equal(t, "requires_review", schedule.PauseStage)
 			assert.Greater(t, time.Until(schedule.Next), 110*time.Second)
 			if tc.mode == "reference" {

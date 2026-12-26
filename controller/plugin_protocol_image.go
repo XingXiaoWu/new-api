@@ -115,7 +115,7 @@ func serveTaskPluginImageProtocol(c *gin.Context, pinned pluginruntime.PinnedEnd
 			return
 		}
 	}
-	if schedule := service.XiaolongbaoPollSchedule(task); schedule.PauseStage != "" && task.Status != model.TaskStatusFailure && task.Status != model.TaskStatusSuccess {
+	if schedule := service.PluginPollSchedule(task); schedule.PauseStage != "" && task.Status != model.TaskStatusFailure && task.Status != model.TaskStatusSuccess {
 		c.JSON(http.StatusAccepted, gin.H{"id": task.TaskID, "status": "queued", "stage": schedule.PauseStage, "message": "Check this task ID later; do not resubmit"})
 		return
 	}
@@ -200,7 +200,7 @@ func waitTaskPluginImageTask(c *gin.Context, task *model.Task, deps pluginProtoc
 	ctx, cancel := context.WithTimeout(c.Request.Context(), deps.submissionTimeout)
 	defer cancel()
 	for {
-		schedule := service.XiaolongbaoPollSchedule(task)
+		schedule := service.PluginPollSchedule(task)
 		if schedule.PauseStage != "" {
 			return nil
 		}

@@ -22,13 +22,13 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/pluginkit"
 	"github.com/QuantumNous/new-api/plugins"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
 
@@ -167,7 +167,7 @@ func UploadTaskPlugin(c *gin.Context) {
 		enabled = *request.Enabled
 	}
 	if enabled {
-		if err = jsplugin.PreflightRoutingConflict(jsplugin.DefaultRegistry.Generation(), loaded); err != nil {
+		if err = preflightTaskPlugin(loaded); err != nil {
 			common.ApiErrorMsg(c, err.Error())
 			return
 		}
@@ -692,7 +692,7 @@ func ActivateTaskPlugin(c *gin.Context) {
 		return
 	}
 	// Activating a version also switches it on.
-	if err = jsplugin.PreflightRoutingConflict(jsplugin.DefaultRegistry.Generation(), loaded); err != nil {
+	if err = preflightTaskPlugin(loaded); err != nil {
 		common.ApiErrorMsg(c, err.Error())
 		return
 	}
@@ -830,6 +830,31 @@ func taskPluginHasFactory(key string) bool {
 	return false
 }
 
+// Legacy overrides may accept a multipart request without uploading its files,
+// or store the raw upstream poll response. Apply the same compatibility gate
+// at activation and when rebuilding from an existing database after upgrade.
+func validateTaskOverride(meta jsplugin.Meta) error {
+	for _, builtin := range jsplugin.DefaultRegistry.Snapshot().Factory {
+		if builtin.Key != meta.Key {
+			continue
+		}
+		for _, capability := range []string{pluginkit.CapabilityBinaryUploads, pluginkit.CapabilityManagedPolling, pluginkit.CapabilityAdminLookup} {
+			if slices.Contains(builtin.RequiredCapabilities, capability) && !slices.Contains(meta.RequiredCapabilities, capability) {
+				return fmt.Errorf("plugin %s must retain built-in capability %s", meta.Key, capability)
+			}
+		}
+		break
+	}
+	return nil
+}
+
+func preflightTaskPlugin(candidate *jsplugin.LoadedPlugin) error {
+	if err := validateTaskOverride(candidate.Meta); err != nil {
+		return err
+	}
+	return jsplugin.PreflightRoutingConflict(jsplugin.DefaultRegistry.Generation(), candidate)
+}
+
 // rejectTaskPluginRoutingConflict answers the request and returns true when
 // the plugin about to serve key fails to compile or does not fit the live
 // routing generation: row as the key's active version switched on, or the
@@ -854,7 +879,7 @@ func rejectTaskPluginRoutingConflict(c *gin.Context, key string, row *model.Task
 	if candidate == nil {
 		return false
 	}
-	if err = jsplugin.PreflightRoutingConflict(jsplugin.DefaultRegistry.Generation(), candidate); err != nil {
+	if err = preflightTaskPlugin(candidate); err != nil {
 		common.ApiErrorMsg(c, err.Error())
 		return true
 	}
@@ -1113,6 +1138,9 @@ func SyncTaskPluginsOnceContext(ctx context.Context) error {
 		} else {
 			compiled, compileErr = jsplugin.CompilePlugin(string(source), jsplugin.Options{Key: plugin.Key, Version: plugin.Version})
 		}
+		if compileErr == nil {
+			compileErr = validateTaskOverride(compiled.Meta)
+		}
 		if compileErr != nil {
 			retainedIncumbent := false
 			if current := currentOverrides[plugin.Key]; current != nil {
@@ -1226,43 +1254,46 @@ func SyncTaskPlugins() {
 	}
 }
 
-// XiaolongbaoLookup exposes only read-only account and catalog operations under RootAuth.
+// TaskPluginLookup runs only catalog and account reads under RootAuth.
 // Task lookups stay on the gateway's owner-scoped task routes.
-func XiaolongbaoLookup(c *gin.Context) {
+func TaskPluginLookup(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	channelID, err := strconv.Atoi(c.Param("channel_id"))
 	if err != nil || channelID <= 0 {
 		c.AbortWithStatus(http.StatusBadRequest)
 		return
 	}
-	path := "/v1/balance"
-	fields := strings.Fields("available_credits permanent_credits limited_credits limited_credits_expires_at")
-	quote := strings.HasSuffix(c.FullPath(), "/quote")
-	if id := c.Param("id"); id != "" {
-		if len(id) != 36 || uuid.Validate(id) != nil {
-			c.AbortWithStatus(http.StatusBadRequest)
-			return
-		}
-		path = "/v1/models/" + id
-		fields = strings.Fields("id type name group modes capabilities assets sizes resolutions aspect_ratios max_reference_images default_resolution quote prices credit_price resolution_prices")
-		if quote {
-			path += "/quote"
-			fields = strings.Fields("model id name calculation type mode resolution seconds reference_seconds credits_per_request min_credits max_credits bills_reference_seconds charged note")
-		}
+	pluginKey := c.Param("key")
+	plugin, ok := jsplugin.DefaultRegistry.Get(pluginKey)
+	if !ok || !plugin.Meta.AdminLookup() {
+		c.AbortWithStatus(http.StatusNotFound)
+		return
 	}
-	query := c.Request.URL.Query()
-	for name, values := range query {
-		if !quote || !slices.Contains([]string{"mode", "resolution", "seconds", "reference_seconds"}, name) || len(values) != 1 || len(values[0]) == 0 || len(values[0]) > 128 {
-			c.AbortWithStatus(http.StatusBadRequest)
-			return
-		}
+	operation := "model"
+	switch {
+	case strings.HasSuffix(c.FullPath(), "/quote"):
+		operation = "quote"
+	case strings.HasSuffix(c.FullPath(), "/balance"):
+		operation = "balance"
 	}
-	if len(query) > 0 {
-		path += "?" + query.Encode()
+	query, err := url.ParseQuery(c.Request.URL.RawQuery)
+	if err != nil {
+		c.AbortWithStatus(http.StatusBadRequest)
+		return
+	}
+	var lookup struct {
+		Path   string   `json:"path"`
+		Fields []string `json:"fields"`
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
+	defer cancel()
+	err = plugin.Engine.CallInto(ctx, &lookup, "buildAdminLookup", map[string]any{"operation": operation, "id": c.Param("id"), "query": map[string][]string(query)})
+	if err != nil || lookup.Path == "" || len(lookup.Fields) == 0 {
+		c.AbortWithStatus(http.StatusBadRequest)
+		return
 	}
 	channel, err := model.GetChannelById(channelID, true)
-	plugin, ok := jsplugin.DefaultRegistry.Get("xiaolongbao")
-	if err != nil || channel == nil || channel.Type != constant.ChannelTypeTaskPlugin || channel.GetSetting().TaskPluginKey != "xiaolongbao" || !ok {
+	if err != nil || channel == nil || channel.Type != constant.ChannelTypeTaskPlugin || channel.GetSetting().TaskPluginKey != pluginKey {
 		c.AbortWithStatus(http.StatusNotFound)
 		return
 	}
@@ -1276,10 +1307,13 @@ func XiaolongbaoLookup(c *gin.Context) {
 		base = plugin.Meta.BaseURL
 	}
 	settings := channel.GetSetting()
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
-	defer cancel()
+	endpoint, err := pluginkit.ChannelEndpoint(base, lookup.Path)
+	if err != nil {
+		c.AbortWithStatus(http.StatusBadRequest)
+		return
+	}
 	response, err := service.PluginFetcher(plugin, base, settings.Proxy, settings)(ctx, jsplugin.FetchRequest{
-		URL: base + path, Method: http.MethodGet, Headers: map[string]string{"Authorization": "Bearer " + key, "Accept": "application/json"},
+		URL: endpoint, Method: http.MethodGet, Headers: map[string]string{"Authorization": "Bearer " + key, "Accept": "application/json"},
 	})
 	if err == nil && (response.Status == 400 || response.Status == 404) {
 		c.AbortWithStatus(response.Status)
@@ -1294,7 +1328,7 @@ func XiaolongbaoLookup(c *gin.Context) {
 		result = data
 	}
 	for name := range result {
-		if !slices.Contains(fields, name) {
+		if !slices.Contains(lookup.Fields, name) {
 			delete(result, name)
 		}
 	}

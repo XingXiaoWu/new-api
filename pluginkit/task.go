@@ -34,10 +34,25 @@ var taskArtifactKeyPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,1
 // carries the removed clientResponse member.
 var ErrSubmitClientResponse = errors.New("parseSubmitResponse must not return clientResponse")
 
+// BinaryUploads maps each ordered reference to a channel-relative POST.
+// The host inserts the returned IDs only after all uploads succeed.
+type BinaryUploads struct {
+	IDField string         `json:"idField"`
+	Items   []BinaryUpload `json:"items"`
+}
+
+type BinaryUpload struct {
+	FileRef            string   `json:"fileRef"`
+	Path               string   `json:"path"`
+	MinDurationSeconds *float64 `json:"minDurationSeconds,omitempty"`
+	MaxDurationSeconds *float64 `json:"maxDurationSeconds,omitempty"`
+}
+
 // RequestDescriptor is the request a request-building hook returns
 // (buildSubmitRequest, buildQueryRequest, buildBatchQueryRequest,
 // buildContentRequest).
 type RequestDescriptor struct {
+	Uploads        *BinaryUploads    `json:"uploads,omitempty"`
 	FallbackURL    string            `json:"fallbackURL,omitempty"`
 	UsageData      map[string]any    `json:"usageData,omitempty"`
 	ResponseType   string            `json:"responseType"`
@@ -129,15 +144,16 @@ func (p *LoadedPlugin) CallRequestDescriptor(ctx context.Context, hook string, a
 // result of parseSubmitResponse. The token counts are the plugin's numbers,
 // unbounded; the host converts them.
 type TaskResult struct {
-	Code             int     `json:"code"`
-	TaskID           string  `json:"taskId"`
-	Status           string  `json:"status"`
-	Progress         string  `json:"progress"`
-	Reason           string  `json:"reason"`
-	URL              string  `json:"url"`
-	RemoteURL        string  `json:"remoteUrl"`
-	CompletionTokens float64 `json:"completionTokens"`
-	TotalTokens      float64 `json:"totalTokens"`
+	TaskData         json.RawMessage `json:"taskData,omitempty"`
+	Code             int             `json:"code"`
+	TaskID           string          `json:"taskId"`
+	Status           string          `json:"status"`
+	Progress         string          `json:"progress"`
+	Reason           string          `json:"reason"`
+	URL              string          `json:"url"`
+	RemoteURL        string          `json:"remoteUrl"`
+	CompletionTokens float64         `json:"completionTokens"`
+	TotalTokens      float64         `json:"totalTokens"`
 	// State is the JSON of the returned state; nil when the result has
 	// none, a null one or one that does not encode.
 	State json.RawMessage `json:"-"`
