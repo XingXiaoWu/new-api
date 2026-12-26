@@ -914,6 +914,19 @@ func TestRelayTaskSubmitXiaolongbaoAssets(t *testing.T) {
 	mp4 := file{"video/mp4", "\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp42"}
 	wav := file{"audio/wav", "RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"}
 	m4a := file{"audio/mp4", "\x00\x00\x00\x18ftypM4A \x00\x00\x02\x00M4A isom"}
+	// Short EBML elements; the segment has unknown size, as in streamed WebM.
+	const webmHeader = "\x1a\x45\xdf\xa3\x87\x42\x82\x84webm\x18\x53\x80\x67\xff"
+	const audioTrack = "\xae\x83\x83\x81\x02"
+	const videoTrack = "\xae\x83\x83\x81\x01"
+	const audioTracks = "\x16\x54\xae\x6b\x85" + audioTrack
+	const mixedTracks = "\x16\x54\xae\x6b\x8a" + audioTrack + videoTrack
+	// 2784 float64 ticks at 2 ms/tick, with Duration preceding TimestampScale.
+	const scaledInfo = "\x15\x49\xa9\x66\x92\x44\x89\x88\x40\xa5\xc0\x00\x00\x00\x00\x00\x2a\xd7\xb1\x83\x1e\x84\x80"
+	// 5500 float32 ticks at the default 1 ms/tick.
+	const defaultInfo = "\x15\x49\xa9\x66\x87\x44\x89\x84\x45\xab\xe0\x00"
+	webmAudio := file{"audio/webm", webmHeader + defaultInfo + audioTracks}
+	webmVideo := file{"video/webm", webmHeader + scaledInfo + mixedTracks}
+	liveAudio := file{"audio/webm", webmHeader + audioTracks + "\x1f\x43\xb6\x75\xff"}
 	frames := []file{png, last}
 	for _, tc := range []struct {
 		name, mode, scenario     string
@@ -924,6 +937,22 @@ func TestRelayTaskSubmitXiaolongbaoAssets(t *testing.T) {
 		{"reference image", "reference", "", []file{png}, true, 0, 1, 1},
 		{"mixed video", "reference", "", []file{png, mp4, wav}, false, 0, 3, 1},
 		{"M4A audio", "reference", "", []file{m4a}, false, 0, 1, 1},
+		{"WebM audio default scale", "reference", "audio only", []file{webmAudio}, false, 0, 1, 1},
+		{"WebM video with audio scaled duration", "reference", "video only", []file{webmVideo}, false, 0, 1, 1},
+		{"WebM video labeled audio", "reference", "audio", []file{{"audio/webm", webmVideo.raw}}, false, 400, 0, 0},
+		{"WebM audio labeled video", "reference", "video", []file{{"video/webm", webmAudio.raw}}, false, 400, 0, 0},
+		{"WebM video on audio model", "reference", "audio", []file{webmVideo}, false, 400, 0, 0},
+		{"WebM audio on video model", "reference", "video", []file{webmAudio}, false, 400, 0, 0},
+		{"WebM above maximum", "reference", "too long", []file{webmVideo}, false, 400, 0, 0},
+		{"WebM below minimum", "reference", "too short", []file{webmVideo}, false, 400, 0, 0},
+		{"WebM missing required duration", "reference", "audio only", []file{liveAudio}, false, 400, 0, 0},
+		{"WebM unrestricted live audio", "reference", "", []file{liveAudio}, false, 0, 1, 1},
+		{"WebM unknown track", "reference", "", []file{{"audio/webm", webmHeader + audioTracks[:len(audioTracks)-1] + "\x11"}}, false, 400, 0, 0},
+		{"WebM truncated second track", "reference", "", []file{png, {"audio/webm", webmVideo.raw[:len(webmVideo.raw)-1]}}, false, 400, 0, 0},
+		{"WebM zero timestamp scale", "reference", "video", []file{{"video/webm", webmHeader + "\x15\x49\xa9\x66\x85\x2a\xd7\xb1\x81\x00" + mixedTracks}}, false, 400, 0, 0},
+		{"WebM nonfinite duration", "reference", "audio", []file{{"audio/webm", webmHeader + "\x15\x49\xa9\x66\x87\x44\x89\x84\x7f\x80\x00\x00" + audioTracks}}, false, 400, 0, 0},
+		{"WebM excessive metadata", "reference", "", []file{{"audio/webm", webmHeader + strings.Repeat("\xec\x80", 8192) + audioTracks}}, false, 400, 0, 0},
+		{"WebM invalid size", "reference", "", []file{{"video/webm", webmHeader + "\x16\x54\xae\x6b\x00" + mixedTracks}}, false, 400, 0, 0},
 		{"first and last", "first_last_frame", "", frames, false, 0, 2, 1},
 		{"first only", "first_frame", "", []file{png}, false, 0, 1, 1},
 		{"optional last frame", "first_last_frame", "optional", []file{png}, false, 0, 1, 1},
@@ -978,7 +1007,18 @@ func TestRelayTaskSubmitXiaolongbaoAssets(t *testing.T) {
 					details++
 					assert.Equal(t, "GET", r.Method)
 					modes := `[{"id":"first_frame"},{"id":"first_last_frame"},{"id":"reference","capabilities":{"max_reference_videos":1},"assets":{"image":{"formats":["png"]},"video":{"max_count":1},"audio":true}}]`
-					if tc.scenario == "optional" {
+					switch tc.scenario {
+					case "audio", "video":
+						modes = `[{"id":"reference","assets":["` + tc.scenario + `"]}]`
+					case "audio only":
+						modes = `[{"id":"reference","assets":{"audio":{"min_duration_seconds":5.5,"max_duration_seconds":5.5}}}]`
+					case "video only":
+						modes = `[{"id":"reference","assets":{"video":{"min_duration_seconds":5.56,"max_duration_seconds":5.57}}}]`
+					case "too long":
+						modes = `[{"id":"reference","assets":{"video":{"max_duration_seconds":5.56}}}]`
+					case "too short":
+						modes = `[{"id":"reference","assets":{"video":{"min_duration_seconds":5.57}}}]`
+					case "optional":
 						modes = `[{"id":"first_last_frame","assets":{"image":{"min_count":1,"max_count":2}}}]`
 					}
 					if tc.image {

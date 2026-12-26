@@ -37,6 +37,7 @@ var xlbFormats = map[string]string{
 type xlbAsset struct {
 	file            *multipart.FileHeader
 	mediaType, kind string
+	webmSeconds     float64
 }
 
 func xlbFailure(status int, reason string, args ...any) *dto.TaskError {
@@ -112,12 +113,21 @@ func (a *TaskAdaptor) PrepareTaskAssets(c *gin.Context, info *relaycommon.RelayI
 		if err != nil {
 			return false, xlbFailure(400, "cannot open asset %d", i+1)
 		}
-		detected, err := mimetype.DetectReader(f)
+		asset := xlbAsset{file: file, mediaType: mediaType, kind: mediaKind}
+		var matches bool
+		if xlbFormats[mediaType] == "webm" {
+			detected, seconds := inspectWebM(f, file.Size)
+			matches = detected == mediaType
+			asset.webmSeconds = seconds
+		} else {
+			detected, err := mimetype.DetectReader(f)
+			matches = err == nil && (detected.Is(mediaType) || mediaType == "audio/mp4" && detected.Is("audio/x-m4a"))
+		}
 		f.Close()
-		if err != nil || (!detected.Is(mediaType) && !(mediaType == "audio/mp4" && detected.Is("audio/x-m4a"))) {
+		if !matches {
 			return false, xlbFailure(400, "asset %d media type mismatch", i+1)
 		}
-		assets[i] = xlbAsset{file, mediaType, mediaKind}
+		assets[i] = asset
 	}
 	shared, err := service.GetHttpClientWithProxySettings(info.ChannelSetting.Proxy, info.ChannelSetting)
 	if err != nil {
@@ -385,14 +395,20 @@ func (asset xlbAsset) allowed(ctx context.Context, spec map[string]any) bool {
 	if !hasMin && !hasMax {
 		return true
 	}
-	f, err := asset.file.Open()
-	if err != nil {
-		return false
+	duration := asset.webmSeconds
+	if ext != "webm" {
+		f, err := asset.file.Open()
+		if err != nil {
+			return false
+		}
+		defer f.Close()
+		if ext == "mov" {
+			ext = "mp4"
+		}
+		duration, err = common.GetAudioDuration(ctx, f, "."+ext)
+		if err != nil {
+			return false
+		}
 	}
-	defer f.Close()
-	if ext == "mov" {
-		ext = "mp4"
-	}
-	duration, err := common.GetAudioDuration(ctx, f, "."+ext)
-	return err == nil && duration > 0 && !math.IsInf(duration, 0) && (!hasMin || duration >= minSeconds) && (!hasMax || duration <= maxSeconds)
+	return duration > 0 && !math.IsInf(duration, 0) && (!hasMin || duration >= minSeconds) && (!hasMax || duration <= maxSeconds)
 }
