@@ -54,6 +54,7 @@ type TaskAdaptor struct {
 	routeRequest   *pluginruntime.RouteRequestContext
 	requestHeaders map[string]string
 	files          []map[string]any
+	assetExpiry    time.Time
 	// hookRequestBody is hookRequestSource as hooks receive it.
 	hookRequestSource map[string]any
 	hookRequestBody   any
@@ -295,6 +296,12 @@ func (a *TaskAdaptor) BuildRequestBody(c *gin.Context, info *relaycommon.RelayIn
 	if err != nil {
 		return nil, err
 	}
+	if a.plugin.Meta.Key == "xiaolongbao" && len(a.files) > 0 {
+		if a.assetExpiry.IsZero() {
+			return nil, errors.New("missing Xiaolongbao asset uploads")
+		}
+		return bytes.NewReader(descriptor.BodyText), nil
+	}
 	if descriptor.BodyType == "multipart" {
 		var form *multipart.Form
 		var body bytes.Buffer
@@ -411,6 +418,9 @@ func inlineJSONFilePlaceholders(c *gin.Context, body any) (any, error) {
 }
 
 func (a *TaskAdaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, body io.Reader) (*http.Response, error) {
+	if !a.assetExpiry.IsZero() && !time.Now().Before(a.assetExpiry) {
+		return nil, errors.New("Xiaolongbao asset expired before submission")
+	}
 	wasStream := info.IsStream
 	info.IsStream = false
 	defer func() { info.IsStream = wasStream }()
@@ -1584,7 +1594,11 @@ func (a *TaskAdaptor) submitContext(c *gin.Context, info *relaycommon.RelayInfo)
 				}
 			}
 			requestHeaders = ClientRequestHeaders(c.Request.Header)
-			if strings.Contains(c.GetHeader("Content-Type"), "multipart/form-data") {
+			if a.submit != nil && a.plugin.Meta.Key == "xiaolongbao" {
+				// Use the original descriptor's file metadata for usage and response
+				// hooks. A later parse failure must not turn uploads into text.
+				files = append(files, a.files...)
+			} else if strings.Contains(c.GetHeader("Content-Type"), "multipart/form-data") {
 				if form, err := common.ParseMultipartFormReusable(c); err == nil {
 					defer form.RemoveAll()
 					for field, headers := range form.File {

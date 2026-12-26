@@ -1,9 +1,14 @@
 package relay
 
 import (
+	"bytes"
 	"encoding/base64"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
@@ -12,9 +17,12 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
+	builtinplugins "github.com/QuantumNous/new-api/plugins"
+	taskjs "github.com/QuantumNous/new-api/relay/channel/task/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
@@ -883,6 +891,304 @@ export function extractUsage() { return {seconds:2}; }
 			}
 			require.NotNil(t, info.TieredBillingSnapshot)
 			assert.Equal(t, tc.expressions["retry-b::declared-model"], info.TieredBillingSnapshot.ExprString)
+		})
+	}
+}
+
+func TestRelayTaskSubmitXiaolongbaoAssets(t *testing.T) {
+	service.InitHttpClient()
+	saveBillingConfig(t)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		billing_setting.PluginBillingExprOption: `{"xiaolongbao::canvas":"tier(\"video\", u(\"seconds\") * 0.02)","xiaolongbao::art":"tier(\"image\", u(\"image_count\") * 0.02)"}`,
+		"billing_setting.billing_mode":          `{}`, "billing_setting.billing_expr": `{}`, "group_ratio_setting.group_ratio": `{"default":1}`,
+	}))
+	source, err := builtinplugins.Source("xiaolongbao")
+	require.NoError(t, err)
+	registry := pluginruntime.NewRegistry()
+	plugin, err := registry.RegisterFactory(source, pluginruntime.Options{Key: "xiaolongbao"})
+	require.NoError(t, err)
+	const mapped = "bd71a54c-f055-4713-ab29-79b5bedffea3"
+	type file struct{ mime, raw string }
+	png := file{"image/png", "\x89PNG\r\n\x1a\nfirst"}
+	last := file{"image/png", "\x89PNG\r\n\x1a\nlast"}
+	mp4 := file{"video/mp4", "\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp42"}
+	wav := file{"audio/wav", "RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"}
+	m4a := file{"audio/mp4", "\x00\x00\x00\x18ftypM4A \x00\x00\x02\x00M4A isom"}
+	// Short EBML elements; the segment has unknown size, as in streamed WebM.
+	const webmHeader = "\x1a\x45\xdf\xa3\x87\x42\x82\x84webm\x18\x53\x80\x67\xff"
+	const audioTrack = "\xae\x83\x83\x81\x02"
+	const videoTrack = "\xae\x83\x83\x81\x01"
+	const audioTracks = "\x16\x54\xae\x6b\x85" + audioTrack
+	const mixedTracks = "\x16\x54\xae\x6b\x8a" + audioTrack + videoTrack
+	// 2784 float64 ticks at 2 ms/tick, with Duration preceding TimestampScale.
+	const scaledInfo = "\x15\x49\xa9\x66\x92\x44\x89\x88\x40\xa5\xc0\x00\x00\x00\x00\x00\x2a\xd7\xb1\x83\x1e\x84\x80"
+	// 5500 float32 ticks at the default 1 ms/tick.
+	const defaultInfo = "\x15\x49\xa9\x66\x87\x44\x89\x84\x45\xab\xe0\x00"
+	webmAudio := file{"audio/webm", webmHeader + defaultInfo + audioTracks}
+	webmVideo := file{"video/webm", webmHeader + scaledInfo + mixedTracks}
+	liveAudio := file{"audio/webm", webmHeader + audioTracks + "\x1f\x43\xb6\x75\xff"}
+	frames := []file{png, last}
+	for _, tc := range []struct {
+		name, mode, scenario     string
+		files                    []file
+		image                    bool
+		status, uploads, submits int
+	}{
+		{"reference image", "reference", "", []file{png}, true, 0, 1, 1},
+		{"mixed video", "reference", "", []file{png, mp4, wav}, false, 0, 3, 1},
+		{"M4A audio", "reference", "", []file{m4a}, false, 0, 1, 1},
+		{"WebM audio default scale", "reference", "audio only", []file{webmAudio}, false, 0, 1, 1},
+		{"WebM video with audio scaled duration", "reference", "video only", []file{webmVideo}, false, 0, 1, 1},
+		{"WebM video labeled audio", "reference", "audio", []file{{"audio/webm", webmVideo.raw}}, false, 400, 0, 0},
+		{"WebM audio labeled video", "reference", "video", []file{{"video/webm", webmAudio.raw}}, false, 400, 0, 0},
+		{"WebM video on audio model", "reference", "audio", []file{webmVideo}, false, 400, 0, 0},
+		{"WebM audio on video model", "reference", "video", []file{webmAudio}, false, 400, 0, 0},
+		{"WebM above maximum", "reference", "too long", []file{webmVideo}, false, 400, 0, 0},
+		{"WebM below minimum", "reference", "too short", []file{webmVideo}, false, 400, 0, 0},
+		{"WebM missing required duration", "reference", "audio only", []file{liveAudio}, false, 400, 0, 0},
+		{"WebM unrestricted live audio", "reference", "", []file{liveAudio}, false, 0, 1, 1},
+		{"WebM unknown track", "reference", "", []file{{"audio/webm", webmHeader + audioTracks[:len(audioTracks)-1] + "\x11"}}, false, 400, 0, 0},
+		{"WebM truncated second track", "reference", "", []file{png, {"audio/webm", webmVideo.raw[:len(webmVideo.raw)-1]}}, false, 400, 0, 0},
+		{"WebM zero timestamp scale", "reference", "video", []file{{"video/webm", webmHeader + "\x15\x49\xa9\x66\x85\x2a\xd7\xb1\x81\x00" + mixedTracks}}, false, 400, 0, 0},
+		{"WebM nonfinite duration", "reference", "audio", []file{{"audio/webm", webmHeader + "\x15\x49\xa9\x66\x87\x44\x89\x84\x7f\x80\x00\x00" + audioTracks}}, false, 400, 0, 0},
+		{"WebM excessive metadata", "reference", "", []file{{"audio/webm", webmHeader + strings.Repeat("\xec\x80", 8192) + audioTracks}}, false, 400, 0, 0},
+		{"WebM invalid size", "reference", "", []file{{"video/webm", webmHeader + "\x16\x54\xae\x6b\x00" + mixedTracks}}, false, 400, 0, 0},
+		{"first and last", "first_last_frame", "", frames, false, 0, 2, 1},
+		{"first only", "first_frame", "", []file{png}, false, 0, 1, 1},
+		{"optional last frame", "first_last_frame", "optional", []file{png}, false, 0, 1, 1},
+		{"required last frame", "first_last_frame", "", []file{png}, false, 400, 0, 0},
+		{"second fails", "reference", "upstream", []file{png, mp4, wav}, false, 502, 2, 0},
+		{"no expiry", "first_last_frame", "expiry", frames, false, 502, 2, 0},
+		{"text with files", "text", "", frames, false, 400, 0, 0},
+		{"URL with files", "reference", "url", frames, false, 400, 0, 0},
+		{"file size limit", "reference", "size", []file{{"image/png", png.raw + strings.Repeat("x", 1<<20)}}, true, 413, 0, 0},
+		{"missing ID", "first_last_frame", "missing", frames, false, 502, 2, 0},
+		{"expired", "first_last_frame", "expired", frames, false, 502, 2, 0},
+		{"no redirect", "first_last_frame", "redirect", frames, false, 502, 2, 0},
+		{"submit fails", "first_last_frame", "submit", frames, false, 503, 2, 1},
+		{"no wallet", "reference", "poor", frames, false, 403, 0, 0},
+		{"unsupported mode", "unknown", "", frames, false, 400, 0, 0},
+		{"wrong frame count", "first_frame", "", frames, false, 400, 0, 0},
+		{"image limit", "reference", "", frames, true, 400, 0, 0},
+		{"wrong frame type", "first_last_frame", "", []file{png, mp4}, false, 400, 0, 0},
+		{"capability limit", "reference", "", []file{mp4, mp4}, false, 400, 0, 0},
+		{"mode format limit", "reference", "", []file{{"image/gif", "GIF89a1234567"}}, false, 400, 0, 0},
+		{"spoofed last", "reference", "", []file{png, {"image/png", "not an image"}}, false, 400, 0, 0},
+		{"empty", "reference", "", []file{{"image/png", ""}}, true, 400, 0, 0},
+		{"count mismatch", "reference", "count", frames, false, 400, 0, 0},
+		{"conflicting IDs", "reference", "mixed", frames, false, 400, 0, 0},
+		{"account override", "reference", "override", frames, false, 400, 0, 0},
+		{"pure text", "text", "", nil, false, 0, 0, 1},
+		{"manual IDs", "reference", "manual", nil, false, 0, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			alias, kind, path := "canvas", "video", "/v1/videos"
+			if tc.image {
+				alias, kind, path = "art", "image", "/v1/images/edits"
+			}
+			c, info := newTaskSubmitContext(t, alias, `{"`+alias+`":"`+mapped+`"}`)
+			defer common.CleanupBodyStorage(c)
+			billing := &imageReservation{limit: 1 << 30}
+			if tc.scenario == "poor" {
+				billing.limit = 0
+			}
+			info.Billing = billing
+			c.Set("group", "default")
+			info.UserGroup, info.UsingGroup, info.OriginModelName = "default", "default", alias
+			var details, uploads, submits, polls int
+			root := "/developer/v1/"
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Positive(t, billing.held)
+				assert.Equal(t, "Bearer selected-key", r.Header.Get("Authorization"))
+				assert.Empty(t, r.Header.Get("Cookie"))
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case root + "models/" + mapped:
+					details++
+					assert.Equal(t, "GET", r.Method)
+					modes := `[{"id":"first_frame"},{"id":"first_last_frame"},{"id":"reference","capabilities":{"max_reference_videos":1},"assets":{"image":{"formats":["png"]},"video":{"max_count":1},"audio":true}}]`
+					switch tc.scenario {
+					case "audio", "video":
+						modes = `[{"id":"reference","assets":["` + tc.scenario + `"]}]`
+					case "audio only":
+						modes = `[{"id":"reference","assets":{"audio":{"min_duration_seconds":5.5,"max_duration_seconds":5.5}}}]`
+					case "video only":
+						modes = `[{"id":"reference","assets":{"video":{"min_duration_seconds":5.56,"max_duration_seconds":5.57}}}]`
+					case "too long":
+						modes = `[{"id":"reference","assets":{"video":{"max_duration_seconds":5.56}}}]`
+					case "too short":
+						modes = `[{"id":"reference","assets":{"video":{"min_duration_seconds":5.57}}}]`
+					case "optional":
+						modes = `[{"id":"first_last_frame","assets":{"image":{"min_count":1,"max_count":2}}}]`
+					}
+					if tc.image {
+						modes = `["text","reference"]`
+					}
+					io.WriteString(w, `{"id":"`+mapped+`","type":"`+kind+`","modes":`+modes+`,"max_reference_images":`+map[bool]string{true: "1", false: "2"}[tc.image]+`}`)
+				case root + "assets":
+					uploads++
+					if !assert.LessOrEqual(t, uploads, len(tc.files)) {
+						return
+					}
+					expected := tc.files[uploads-1]
+					assert.Equal(t, "POST", r.Method)
+					assert.Equal(t, "type="+url.QueryEscape(expected.mime), r.URL.RawQuery)
+					assert.Equal(t, "application/octet-stream", r.Header.Get("Content-Type"))
+					assert.Equal(t, int64(len(expected.raw)), r.ContentLength)
+					data, err := io.ReadAll(r.Body)
+					assert.NoError(t, err)
+					assert.Equal(t, expected.raw, string(data))
+					if uploads == 2 {
+						switch tc.scenario {
+						case "redirect":
+							http.Redirect(w, r, "/private", http.StatusTemporaryRedirect)
+							return
+						case "upstream":
+							http.Error(w, "private-body", http.StatusOK)
+							return
+						case "missing":
+							w.WriteHeader(201)
+							io.WriteString(w, `{"expires_at":"2099-01-01T00:00:00Z"}`)
+							return
+						case "expiry":
+							w.WriteHeader(201)
+							io.WriteString(w, `{"id":"B"}`)
+							return
+						case "expired":
+							w.WriteHeader(201)
+							io.WriteString(w, `{"id":"B","expires_at":"2000-01-01T00:00:00Z"}`)
+							return
+						}
+					}
+					w.WriteHeader(201)
+					io.WriteString(w, `{"id":"`+string(rune('A'+uploads-1))+`","expires_at":"2099-01-01T00:00:00Z"}`)
+				case root + kind + "s":
+					submits++
+					assert.Equal(t, tc.uploads, uploads)
+					assert.Equal(t, "POST", r.Method)
+					assert.NotEmpty(t, r.Header.Get("Idempotency-Key"))
+					var got map[string]any
+					assert.NoError(t, common.DecodeJson(r.Body, &got))
+					want := map[string]any{"prompt": "p", "model": mapped, "mode": tc.mode}
+					if !tc.image {
+						want["seconds"] = float64(5)
+					}
+					if tc.uploads > 0 {
+						want["asset_ids"] = []any{"A", "B", "C"}[:tc.uploads]
+					} else if tc.scenario == "manual" {
+						want["asset_ids"] = []any{"known"}
+					}
+					assert.Equal(t, want, got)
+					if tc.scenario == "submit" {
+						http.Error(w, "private-body", 503)
+						return
+					}
+					io.WriteString(w, `{"id":"job","echo":"private-body"}`)
+				case root + kind + "s/job":
+					polls++
+					assert.Equal(t, "GET", r.Method)
+					io.WriteString(w, `{"status":"running"}`)
+				default:
+					t.Errorf("unexpected upstream path: %s", r.URL.Path)
+					w.WriteHeader(404)
+				}
+			}))
+			defer server.Close()
+			base := server.URL + "/developer"
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, base)
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeTaskPlugin)
+			common.SetContextKey(c, constant.ContextKeyChannelKey, "selected-key")
+			if tc.scenario == "override" {
+				common.SetContextKey(c, constant.ContextKeyChannelHeaderOverride, map[string]any{"Authorization": "Bearer different"})
+			}
+			protocol := "openai_" + kind
+			pc := pluginruntime.ProtocolRequestContext{Protocol: protocol, Model: alias}
+			if len(tc.files) > 0 {
+				fields := map[string][]string{"prompt": {"p"}, "model": {alias}, "mode": {tc.mode}, "asset_count": {strconv.Itoa(len(tc.files))}}
+				if !tc.image {
+					fields["seconds"] = []string{"5"}
+				}
+				if tc.scenario == "count" {
+					fields["asset_count"] = []string{"1"}
+				}
+				if tc.scenario == "url" {
+					fields["asset_url"] = []string{"https://invalid.example/private"}
+				}
+				if tc.scenario == "mixed" {
+					fields["asset_ids"] = []string{"known"}
+				}
+				var buf bytes.Buffer
+				writer := multipart.NewWriter(&buf)
+				for key, values := range fields {
+					require.NoError(t, writer.WriteField(key, values[0]))
+				}
+				for _, f := range tc.files {
+					part, err := writer.CreatePart(textproto.MIMEHeader{"Content-Disposition": {`form-data; name="assets"; filename="private.png"`}, "Content-Type": {f.mime}})
+					require.NoError(t, err)
+					_, err = io.WriteString(part, f.raw)
+					require.NoError(t, err)
+				}
+				require.NoError(t, writer.Close())
+				c.Request = httptest.NewRequest("POST", path, &buf)
+				c.Request.Header.Set("Content-Type", writer.FormDataContentType())
+			} else {
+				value := map[string]any{"model": alias, "prompt": "p", "seconds": 5}
+				if tc.scenario == "manual" {
+					value["asset_ids"] = []string{"known"}
+				}
+				encoded, err := common.Marshal(value)
+				require.NoError(t, err)
+				c.Request = httptest.NewRequest("POST", path, bytes.NewReader(encoded))
+				c.Request.Header.Set("Content-Type", "application/json")
+			}
+			c.Set(pluginruntime.ContextKeyPinnedPlugin, pluginruntime.PinnedPlugin{Generation: registry.Generation(), Plugin: plugin})
+			c.Set(pluginruntime.ContextKeyPinnedEndpoint, pluginruntime.PinnedEndpoint{Plugin: plugin, Protocol: protocol, Model: alias})
+			c.Set(pluginruntime.ContextKeyProtocolRequest, pc)
+			c.Set(pluginruntime.ContextKeyRouteRequest, pluginruntime.RouteRequestContext{})
+			require.Nil(t, middleware.RefreshTaskPluginRequest(c))
+			if tc.scenario == "size" {
+				// Exercise the submit-time limit independently of the middleware cap.
+				previous := constant.MaxFileDownloadMB
+				t.Cleanup(func() { constant.MaxFileDownloadMB = previous })
+				constant.MaxFileDownloadMB = 1
+			}
+			result, taskErr := RelayTaskSubmit(c, info)
+			assert.Equal(t, tc.uploads, uploads)
+			assert.Equal(t, tc.submits, submits)
+			if tc.status != 0 {
+				require.NotNil(t, taskErr)
+				assert.Equal(t, tc.status, taskErr.StatusCode, "%+v", taskErr)
+				assert.NotContains(t, taskErr.Message, "private")
+				if tc.uploads > 0 {
+					assert.True(t, taskErr.NoRetry)
+				}
+				if tc.scenario == "poor" {
+					assert.Zero(t, details)
+				}
+				return
+			}
+			require.Nil(t, taskErr, "%+v", taskErr)
+			require.NotNil(t, result)
+			assert.Equal(t, "job", result.UpstreamTaskID)
+			assert.Equal(t, billing.held, result.Quota)
+			units := 5.0
+			if tc.image {
+				units = 1
+			}
+			assert.Equal(t, int(units*0.02*common.QuotaPerUnit), result.Quota)
+			if len(tc.files) > 0 {
+				assert.Equal(t, 1, details)
+				assert.JSONEq(t, `{"id":"job"}`, string(result.TaskData))
+			} else {
+				assert.Zero(t, details)
+			}
+			poll := taskjs.New(plugin)
+			poll.Init(info)
+			response, err := poll.FetchTask(base, "different", &model.Task{Action: info.Action, PrivateData: model.TaskPrivateData{Key: "selected-key", UpstreamTaskID: "job"}}, "")
+			require.NoError(t, err)
+			response.Body.Close()
+			assert.Equal(t, 1, polls)
+			assert.Equal(t, tc.uploads, uploads)
 		})
 	}
 }
