@@ -3049,7 +3049,9 @@ func TestXiaolongbaoMultipartLifecycle(t *testing.T) {
 		{"video with audio", "reference", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var uploaded, submitted, checks int
+			var uploaded, submitted, checks, refreshes int
+			const directURL = "https://xiaolongbao.ltd/video-artifacts/up.mp4?v=demo%2B1&sig=mock"
+			expires := time.Now().Add(time.Hour).Unix()
 			files := []string{"\x89PNG\r\n\x1a\n123456789", "GIF89a123456789"}
 			media := []string{"image/png", "image/gif"}
 			request := map[string]any{"prompt": "hello", "mode": tc.mode}
@@ -3101,6 +3103,11 @@ func TestXiaolongbaoMultipartLifecycle(t *testing.T) {
 					fmt.Fprint(w, `{"id":"up","status":"queued","stage":"preparing_submission"}`)
 				case "/v1/tasks/up":
 					http.NotFound(w, r)
+				case "/v1/videos/up/download-url":
+					refreshes++
+					assert.Equal(t, http.MethodGet, r.Method)
+					assert.Equal(t, "no-store", r.Header.Get("Cache-Control"))
+					fmt.Fprintf(w, `{"id":"up","signed_download_url":%q,"signed_download_url_expires_at":%d}`, directURL, expires)
 				case "/v1/videos/up":
 					checks++
 					if checks == 2 {
@@ -3185,6 +3192,17 @@ func TestXiaolongbaoMultipartLifecycle(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, "SUCCESS", result.Status)
 				assert.EqualValues(t, 9, result.UsageFacts["reference_seconds"])
+				require.Equal(t, 1, refreshes)
+				task.TaskID, task.Status, task.Data = "task_public", model.TaskStatusSuccess, result.PluginTaskData
+				rendered, err := a.ConvertToOpenAIVideo(task)
+				require.NoError(t, err)
+				var video map[string]any
+				require.NoError(t, common.Unmarshal(rendered, &video))
+				assert.Equal(t, "task_public", video["id"])
+				assert.Equal(t, directURL, video["url"])
+				assert.Equal(t, directURL, video["signed_download_url"])
+				assert.EqualValues(t, expires, video["signed_download_url_expires_at"])
+				assert.NotContains(t, string(rendered), "secret")
 			}
 			assert.Equal(t, 1, submitted)
 		})

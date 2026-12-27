@@ -9,7 +9,7 @@ export const meta = {
     en: "Xiaolongbao asynchronous image and video generation",
     zh: "小笼包异步图片与视频生成",
   },
-  version: "1.4.0",
+  version: "1.5.0",
   requiredCapabilities: ["binary-uploads@1", "managed-polling@1", "admin-lookup@1"],
   author: { name: "QuantumNous" },
   fetchMode: "per_task",
@@ -655,7 +655,7 @@ export function parseSubmitResponse(ctx, resp) {
   const body = plainObject(resp.body) || {};
   const taskId = trimmed(body.id || body.task_id);
   if (!taskId) throw new Error(body.error ? taskError(ctx, body) : "task_id is empty");
-  const parsed = parseTaskResult(ctx, body.status || body.stage || body.error ? body : { ...body, status: "submitted" }, resp);
+  const parsed = parseResult(ctx, body.status || body.stage || body.error ? body : { ...body, status: "submitted" }, resp, false);
   const taskData =
     ctx.files?.length && !body.status && !body.stage && !body.error ? { id: taskId } : { status: parsed.status, stage: parsed.state.pauseStage || undefined };
   const result = { taskId, taskData, state: parsed.state };
@@ -663,6 +663,7 @@ export function parseSubmitResponse(ctx, resp) {
     result.immediate = { status: "FAILURE", reason: parsed.reason, progress: "100%" };
   } else if (parsed.status === "SUCCESS" && actionKind(ctx.action) === "video") {
     const facts = extractUsageOnComplete({ state: parsed.state, action: ctx.action }, parsed, body);
+    Object.assign(taskData, parsed.taskData);
     taskData.seconds = facts.seconds;
     taskData.reference_seconds = facts.reference_seconds;
     result.immediate = { status: "SUCCESS", progress: "100%" };
@@ -714,7 +715,7 @@ export function buildQueryRequest(ctx) {
     url: ctx.baseUrl + "/v1/tasks/" + encodeURIComponent(ctx.taskId),
     fallbackURL: ctx.baseUrl + (kind === "image" ? "/v1/images/" : "/v1/videos/") + encodeURIComponent(ctx.taskId),
     method: "GET",
-    headers: { Authorization: "Bearer " + ctx.apiKey, Accept: "application/json" },
+    headers: { Authorization: "Bearer " + ctx.apiKey, Accept: "application/json", "Cache-Control": "no-store" },
   };
 }
 
@@ -722,7 +723,33 @@ function taskError(ctx, value) {
   const error = value.error;
   const message = trimmed(typeof error === "string" ? error : error?.message || error?.code || value.message || value.code);
   if (/credits|balance|余额|积分/i.test(message)) return "Upstream credit or pricing error";
+  if (/video-artifacts\/|[?&]sig=/i.test(message)) return "task failed";
   return message && !(ctx.apiKey && message.includes(ctx.apiKey)) ? message.slice(0, 512) : "task failed";
+}
+
+// Keep the signed URL byte-for-byte. Never expose the authenticated download_url.
+function videoLink(data, apiKey) {
+  const url = data.signed_download_url;
+  const expires = data.signed_download_url_expires_at;
+  if (typeof url !== "string" || !/^https:\/\/(?:[a-z0-9-]+\.)*xiaolongbao\.ltd\/video-artifacts\/[^\s?#\\]+\?[^\s#\\]+$/i.test(url)) return null;
+  if (apiKey && url.includes(apiKey)) return null;
+  if (!Number.isInteger(expires) || expires < Math.floor(Date.now() / 1000) + 60 || expires > 9999999999) return null;
+  return { signed_download_url: url, signed_download_url_expires_at: expires };
+}
+
+function refreshVideoLink(ctx) {
+  if (!ctx.taskId || !ctx.baseUrl || !ctx.apiKey) return null;
+  try {
+    const response = utils.fetch({
+      method: "GET",
+      url: ctx.baseUrl + "/v1/videos/" + encodeURIComponent(ctx.taskId) + "/download-url",
+      headers: { Authorization: "Bearer " + ctx.apiKey, Accept: "application/json", "Cache-Control": "no-store" },
+    });
+    if (response.status === 200 && response.body?.id === ctx.taskId) return videoLink(response.body, ctx.apiKey);
+  } catch (error) {
+    // Signing is optional. Never log the response or retry a completed job.
+  }
+  return null;
 }
 
 export function pollHints(state, body) {
@@ -733,6 +760,10 @@ export function pollHints(state, body) {
 }
 
 export function parseTaskResult(ctx, body, response) {
+  return parseResult(ctx, body, response, true);
+}
+
+function parseResult(ctx, body, response, canRefresh) {
   const value = plainObject(body) || {};
   const terminal = trimmed(value.status).toLowerCase();
   const terminalStatuses = {
@@ -781,6 +812,14 @@ export function parseTaskResult(ctx, body, response) {
   const taskData = {};
   if (pauseStage) taskData.stage = pauseStage;
   if (Array.isArray(value.images)) taskData.images = value.images.map((image, index) => ({ index: imageIndex(image, index) }));
+  if (status === "SUCCESS" && actionKind(ctx.action) === "video" && (!value.object || value.object === "video")) {
+    const id = value.id || value.task_id;
+    if (!ctx.taskId || !id || id === ctx.taskId) {
+      let link = videoLink(value, ctx.apiKey);
+      if (!link && canRefresh && !(delay > 0) && (!response?.status || response.status === 200)) link = refreshVideoLink(ctx);
+      if (link) Object.assign(taskData, link);
+    }
+  }
   const result = { status, state, taskData };
   if (value.progress !== undefined) {
     const progress = Number(String(value.progress).replace("%", ""));
@@ -879,8 +918,10 @@ export const protocols = {
       if (data.stage === "requires_review" && output.status === "queued") output.stage = data.stage;
       if (task.updated_at && (task.status === "SUCCESS" || task.status === "FAILURE")) output.completed_at = task.updated_at;
       if (task.status === "SUCCESS") {
-        const artifact = plainObject(artifacts.video);
-        const url = trimmed(artifact && artifact.url);
+        // Terminal reads render a saved snapshot and cannot make authenticated requests.
+        const link = videoLink(data);
+        if (link) Object.assign(output, link);
+        const url = link ? link.signed_download_url : trimmed(artifacts.video?.url);
         if (url) output.url = url;
       }
       if (task.status === "FAILURE") output.error = { message: task.fail_reason || "task failed", code: "task_failed" };
