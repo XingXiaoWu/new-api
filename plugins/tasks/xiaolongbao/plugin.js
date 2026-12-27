@@ -9,7 +9,7 @@ export const meta = {
     en: "Xiaolongbao asynchronous image and video generation",
     zh: "小笼包异步图片与视频生成",
   },
-  version: "1.3.0",
+  version: "1.4.0",
   requiredCapabilities: ["binary-uploads@1", "managed-polling@1", "admin-lookup@1"],
   author: { name: "QuantumNous" },
   fetchMode: "per_task",
@@ -107,7 +107,25 @@ function rejectUnsupported(body, keys, kind) {
 }
 
 function normalizeVideoBody(body, model, files) {
-  rejectUnsupported(body, ["image", "images", "input_reference", "file", "files", "negative_prompt", "audio", "seed", "metadata"], "video");
+  rejectUnsupported(
+    body,
+    [
+      "image",
+      "images",
+      "image_url",
+      "video_url",
+      "reference_image",
+      "reference_video",
+      "input_reference",
+      "file",
+      "files",
+      "negative_prompt",
+      "audio",
+      "seed",
+      "metadata",
+    ],
+    "video"
+  );
   if (body.size !== undefined && body.size !== null && body.size !== "") throw new Error("size is not supported for video; use resolution");
   const prompt = trimmed(body.prompt);
   const assets = normalizeAssetIds(body.asset_ids);
@@ -125,7 +143,25 @@ function normalizeVideoBody(body, model, files) {
 }
 
 function normalizeImageBody(body, model, files) {
-  rejectUnsupported(body, ["image", "images", "input_reference", "file", "files", "negative_prompt", "audio", "seed", "metadata"], "image");
+  rejectUnsupported(
+    body,
+    [
+      "image",
+      "images",
+      "image_url",
+      "video_url",
+      "reference_image",
+      "reference_video",
+      "input_reference",
+      "file",
+      "files",
+      "negative_prompt",
+      "audio",
+      "seed",
+      "metadata",
+    ],
+    "image"
+  );
   if (body.n !== undefined && numberValue(body.n, "n", 1, 128) !== 1) throw new Error("n must be 1; Xiaolongbao does not support image batches");
   const prompt = trimmed(body.prompt);
   if (!prompt) throw new Error("prompt is required");
@@ -219,18 +255,14 @@ function catalogAuthError(ctx, response) {
   return code === "INVALID_API_KEY" ? message + "; INVALID_API_KEY" : message;
 }
 
-function modelCatalog(response, kind) {
-  if (response.status < 200 || response.status >= 300) {
-    throw new Error("Xiaolongbao model list request failed with HTTP " + response.status);
-  }
-  const page = typeof response.body === "string" ? JSON.parse(response.body) : response.body;
-  if (!page || !Array.isArray(page.data) || page.error) throw new Error("Invalid Xiaolongbao model list");
+function modelCatalog(page, kind, prefix = "小笼包[模型列表] ") {
+  if (!page || !Array.isArray(page.data) || page.error) throw new Error(prefix + "缺少有效的 data 列表，请检查渠道地址。");
   const models = [];
   const seen = new Set();
   for (const item of page.data) {
     // Some deployments return video entries even for ?type=image. Older lists omit type.
     if (item && item.type != null && item.type !== kind) continue;
-    if (!item || typeof item.id !== "string" || !item.id.trim()) throw new Error("Missing Xiaolongbao model ID");
+    if (!item || typeof item.id !== "string" || !item.id.trim()) throw new Error(prefix + "上游返回的模型缺少 ID。");
     const id = item.id.trim();
     if (seen.has(id)) continue;
     seen.add(id);
@@ -263,8 +295,12 @@ function modelAliases(models) {
 
 export function convertResponse(ctx, response) {
   if (response.status === 401) return { error: { status: 401, message: catalogAuthError(ctx, response) } };
+  if (response.status < 200 || response.status >= 300) {
+    throw new Error("Xiaolongbao model list request failed with HTTP " + response.status);
+  }
+  const page = typeof response.body === "string" ? JSON.parse(response.body) : response.body;
   const models = new Map((ctx.state?.data || []).map((item) => [item.id, item]));
-  for (const { id, group } of modelCatalog(response, ctx.state ? "video" : "image")) {
+  for (const { id, group } of modelCatalog(page, ctx.state ? "video" : "image")) {
     const model = models.get(id) || { id, object: "model" };
     // Group labels are only for display. Channel mappings must target the original ID.
     if (!model.metadata && typeof group?.name === "string" && group.name.trim()) {
@@ -279,38 +315,88 @@ export function convertResponse(ctx, response) {
   return { body: { object: "list", data } };
 }
 
-function resolveModelID(ctx, kind, mode) {
-  const model = trimmed(ctx.upstreamModel) || trimmed(ctx.model);
-  if (!model) throw new Error("model is required");
-  if (modelUUID.test(model)) return model;
+function modeID(item) {
+  return typeof item === "string" ? item : item?.id;
+}
 
-  const response = utils.fetch({
-    url: ctx.baseUrl + "/v1/models?type=" + kind,
-    headers: { Authorization: "Bearer " + ctx.apiKey, Accept: "application/json" },
-  });
-  if (response.status === 401) throw new Error(catalogAuthError(ctx, response));
-  const catalog = modelCatalog(response, kind);
-  if (!catalog.length) throw new Error("No usable Xiaolongbao " + kind + " models at " + catalogAddress(ctx) + "?type=" + kind);
+function selectMode(modes, requested, kind) {
+  const exact = modes.find((item) => modeID(item) === requested);
+  if (exact || kind !== "video" || requested !== "reference") return exact;
+  // Some video models use the plural ID. Frame modes are never interchangeable.
+  return modes.find((item) => modeID(item) === "references");
+}
+
+function unsupportedMode(prefix, requested, modes) {
+  const safeID = (id) => typeof id === "string" && /^[a-zA-Z0-9_-]{1,48}$/.test(id);
+  const ids = [...new Set(modes.map(modeID).filter(safeID))];
+  const available = ids.join(", ").slice(0, 160) || "未提供有效模式 ID";
+  return new Error(prefix + "模型不支持当前 mode=" + (safeID(requested) ? requested : "无效值") + "，可用模式：" + available + "。请核对生成模式或更换模型。");
+}
+
+function resolveModelID(checks, model, kind, mode) {
+  const page = lookup(checks, "模型列表", "/v1/models?type=" + kind);
+  const prefix = "小笼包[模型列表] 任务未提交：";
+  const catalog = modelCatalog(page, kind, prefix);
+  if (!catalog.length) throw new Error(prefix + "没有可用的 " + kind + " 模型，请检查渠道权限和模型类型。");
   let chosen = catalog.find((item) => item.id === model);
   if (!chosen) {
     const id = modelAliases(catalog).get(model);
-    if (id === null) throw new Error("Ambiguous Xiaolongbao model name; use the model ID");
-    if (!id) throw new Error("Unknown Xiaolongbao " + kind + " model");
+    if (id === null) throw new Error(prefix + "存在同名模型，请将渠道模型映射到上游 UUID。");
+    if (!id) throw new Error(prefix + "找不到对应的 " + kind + " 模型，请更新模型列表和渠道映射。");
     chosen = catalog.find((item) => item.id === id);
   }
-  if (Array.isArray(chosen.modes) && !chosen.modes.some((entry) => (typeof entry === "string" ? entry : entry && entry.id) === mode)) {
-    throw new Error("Unsupported Xiaolongbao " + kind + " mode: " + mode);
-  }
+  if (Array.isArray(chosen.modes) && !selectMode(chosen.modes, mode, kind)) throw unsupportedMode(prefix, mode, chosen.modes);
   return chosen.id;
 }
 
-function lookup(ctx, path) {
-  const response = utils.fetch({ url: ctx.baseUrl + path, headers: { Authorization: "Bearer " + ctx.apiKey, Accept: "application/json" } });
-  if (response.status === 401) throw new Error(catalogAuthError(ctx, response));
-  if (response.status !== 200) throw new Error("Xiaolongbao lookup failed with HTTP " + response.status);
-  const value = typeof response.body === "string" ? JSON.parse(response.body) : response.body;
-  if (!plainObject(value) || value.error) throw new Error("Invalid Xiaolongbao response");
-  return plainObject(value.data) || value;
+// Only return known diagnostics. A raw fetch error may contain private hosts or credentials.
+function lookupFailure(error) {
+  const message = String(error.message || error).replace(/^utils\.fetch to \S+ failed: /, "");
+  if (/ran past|used up their/i.test(message)) return { hint: "预查累计超时，请检查上游响应速度和渠道代理。" };
+  if (/no such host|name resolution/i.test(message)) return { hint: "DNS 解析失败，请检查渠道地址和服务器 DNS。" };
+  if (/x509|certificate/i.test(message)) return { hint: "TLS 证书校验失败，请检查渠道域名、证书链和服务器时间。" };
+  if (/TLS handshake timeout/i.test(message)) return { transient: "TLS 握手超时" };
+  if (/\btimeout\b|timed out|deadline exceeded/i.test(message)) return { transient: "上游请求超时" };
+  if (/connection reset|unexpected EOF|broken pipe/i.test(message)) return { transient: "上游连接中断" };
+  return { hint: "预查请求失败，请检查渠道地址、代理和 New API 的 fetch 日志。" };
+}
+
+function lookup(checks, stage, path) {
+  const request = { method: "GET", url: checks.baseUrl + path, headers: { Authorization: "Bearer " + checks.apiKey, Accept: "application/json" } };
+  const prefix = "小笼包[" + stage + "] 任务未提交：";
+  let retried = false;
+  for (;;) {
+    let response, failure;
+    try {
+      response = utils.fetch(request);
+    } catch (error) {
+      failure = lookupFailure(error);
+    }
+    if (failure) {
+      if (failure.hint) throw new Error(prefix + failure.hint);
+      if (checks.retryAvailable) {
+        checks.retryAvailable = false;
+        retried = true;
+        continue;
+      }
+      const retry = retried ? "已重试 1 次" : checks.direct ? "重试次数已用完" : "未重试，映射到模型 UUID 可预留一次重试";
+      throw new Error(prefix + failure.transient + "（" + retry + "）。请检查 New API 服务器出口网络和渠道代理。");
+    }
+    const { status, body } = response;
+    if (status !== 200) {
+      const hints = {
+        401: "请检查渠道密钥和服务地址",
+        403: "请检查渠道权限和出口 IP 白名单",
+        404: "请检查渠道地址和模型 ID 映射",
+        429: "上游限流，请稍后再试",
+      };
+      const hint = hints[status] || (status >= 500 ? "请检查上游服务和渠道代理" : "请检查上游接口配置和请求参数");
+      const code = status === 401 && (body?.code === "INVALID_API_KEY" || body?.error?.code === "INVALID_API_KEY") ? " INVALID_API_KEY" : "";
+      throw new Error(prefix + "上游 HTTP " + status + code + "，" + hint + "。");
+    }
+    if (!plainObject(body) || body.error) throw new Error(prefix + "上游未返回有效的 JSON 数据，请检查渠道地址和反向代理。");
+    return plainObject(body.data) || body;
+  }
 }
 
 export function buildAdminLookup({ operation, id, query }) {
@@ -322,22 +408,32 @@ export function buildAdminLookup({ operation, id, query }) {
   if (!modelUUID.test(id)) throw new Error("Invalid model ID");
   const path = "/v1/models/" + id;
   if (operation === "model") {
-    return { path, fields: "id type name group modes capabilities assets sizes resolutions aspect_ratios max_reference_images default_resolution quote prices credit_price resolution_prices".split(" ") };
+    return {
+      path,
+      fields:
+        "id type name group modes capabilities assets sizes resolutions aspect_ratios max_reference_images default_resolution quote prices credit_price resolution_prices".split(
+          " "
+        ),
+    };
   }
   if (operation !== "quote") throw new Error("Invalid operation");
   const params = keys.sort().map((name) => {
     const values = query[name];
-    if (!["mode", "resolution", "seconds", "reference_seconds"].includes(name) || values.length !== 1 || !values[0] || values[0].length > 128) throw new Error("Invalid quote query");
+    if (!["mode", "resolution", "seconds", "reference_seconds"].includes(name) || values.length !== 1 || !values[0] || values[0].length > 128)
+      throw new Error("Invalid quote query");
     return name + "=" + encodeURIComponent(values[0]);
   });
   return {
     path: path + "/quote" + (params.length ? "?" + params.join("&") : ""),
-    fields: "model id name calculation type mode resolution seconds reference_seconds credits_per_request min_credits max_credits bills_reference_seconds charged note".split(" "),
+    fields:
+      "model id name calculation type mode resolution seconds reference_seconds credits_per_request min_credits max_credits bills_reference_seconds charged note".split(
+        " "
+      ),
   };
 }
 
 export function parseAssetUpload({ status, body }) {
-  if (status !== 201 || !plainObject(body) || body.error != null || typeof body.id !== "string") throw new Error("Invalid asset receipt");
+  if (status !== 201 || !plainObject(body) || body.error != null || typeof body.id !== "string" || !trimmed(body.id)) throw new Error("Invalid asset receipt");
   const expiry = body.expires_at;
   const timestamp = typeof expiry === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(expiry);
   const expiresAt = Number.isSafeInteger(expiry) ? expiry * 1000 : timestamp ? Date.parse(expiry) : NaN;
@@ -363,6 +459,13 @@ function checkCount(count, min, max) {
   if (max != null && (!Number.isInteger(max) || count > max)) throw new Error("Invalid asset count");
 }
 
+function allowsOptionalLastFrame(spec) {
+  const caps = spec.capabilities || {};
+  const rules = assetRules(spec.assets || caps.assets) || {};
+  const image = rules.image ?? rules.images;
+  return (image?.min_count ?? image?.min ?? caps.min_reference_images ?? caps.min_images ?? spec.min_images ?? rules.min_count) === 1;
+}
+
 function validateAssets(body, files, kind, detail, spec) {
   const frameMode = body.mode === "first_frame" || body.mode === "first_last_frame";
   const counts = { image: 0, video: 0, audio: 0 };
@@ -372,25 +475,47 @@ function validateAssets(body, files, kind, detail, spec) {
   if (kind === "image" && detail.max_reference_images != null && total > detail.max_reference_images) throw new Error("Too many reference images");
   const caps = spec.capabilities || {};
   const limits = assetRules(spec.assets || caps.assets) || {};
-  const imageRule = limits.image ?? limits.images;
-  const optionalLast = (imageRule?.min_count ?? imageRule?.min ?? caps.min_reference_images) === 1;
   if (body.mode === "first_frame" && total !== 1) throw new Error("First frame requires one image");
-  if (body.mode === "first_last_frame" && total !== 2 && !(optionalLast && total === 1)) throw new Error("First and last frames require two images");
+  if (body.mode === "first_last_frame" && total !== 2 && !(total === 1 && allowsOptionalLastFrame(spec)))
+    throw new Error("First and last frames require two images");
+  let videoSeconds = 0;
   const items = files.map((file) => {
     const mime = file.mimeType;
-    if (!/^(image\/(png|jpeg|webp|gif)|video\/(mp4|quicktime|webm)|audio\/(mpeg|wav|mp4|aac|ogg|flac|webm))$/.test(mime)) throw new Error("Unsupported reference format");
+    if (!/^(image\/(png|jpeg|webp|gif)|video\/(mp4|quicktime|webm)|audio\/(mpeg|wav|mp4|aac|ogg|flac|webm))$/.test(mime))
+      throw new Error("Unsupported reference format");
     const type = mime.split("/")[0];
     if (type !== "image" && (kind === "image" || frameMode)) throw new Error("Image assets required");
     if (!(file.size > 0 && file.size <= (type === "image" ? 25 : 30) * 1048576)) throw new Error("Invalid reference file size");
+    if (file.field === "assets" && ((type === "image" && counts.video) || (type !== "audio" && counts.audio)))
+      throw new Error("Expected image, video, audio order");
+    if (type === "video") {
+      if (!Number.isFinite(file.durationSeconds) || file.durationSeconds <= 0) throw new Error("Invalid reference_seconds: missing measured video duration");
+      videoSeconds += file.durationSeconds;
+    }
     counts[type]++;
     return { fileRef: file.ref, path: "/v1/assets?type=" + encodeURIComponent(mime) };
   });
-  if (body.reference_seconds && (!total || frameMode || (files.length && !counts.video) || body.reference_seconds > (limits.video?.max_seconds ?? limits.videos?.max_seconds ?? caps.max_reference_seconds))) throw new Error("Invalid reference_seconds");
+  if (counts.video) {
+    // Quote the aggregate once, never trust a form field in place of the inspected files.
+    const measured = numberValue(Math.ceil(videoSeconds), "reference_seconds", 1, MAX_SECONDS);
+    if (body.reference_seconds !== undefined && body.reference_seconds !== measured) throw new Error("Invalid reference_seconds");
+    body.reference_seconds = measured;
+  }
+  if (
+    body.reference_seconds &&
+    (!total ||
+      frameMode ||
+      (files.length && !counts.video) ||
+      body.reference_seconds > (limits.video?.max_seconds ?? limits.videos?.max_seconds ?? caps.max_reference_seconds))
+  )
+    throw new Error("Invalid reference_seconds");
   // An existing ID carries no media metadata. Its bytes are checked by the account-bound upstream.
   if (!files.length && (kind === "image" || frameMode)) counts.image = total;
   for (const layer of [detail, detail.capabilities, spec, caps]) {
     if (!layer) continue;
     checkCount(total, layer.min_assets, layer.max_assets);
+    checkCount(total, layer.material_min, layer.material_max);
+    if (layer.audio_requires_image_or_video && counts.audio && !counts.image && !counts.video) throw new Error("Audio requires image or video");
     const rules = assetRules(layer.assets);
     checkCount(total, rules?.min_count, rules?.max_count);
     const typed = Array.isArray(layer.assets) || (rules && Object.keys(counts).some((type) => type in rules || type + "s" in rules));
@@ -405,23 +530,49 @@ function validateAssets(body, files, kind, detail, spec) {
       checkCount(count, rule?.min, typeof rule === "number" ? rule : rule?.max);
       if (rule?.required && !count) throw new Error("Missing required asset");
       if (!count) continue;
-      if (layer["supports_" + type] === false || (layer.asset_types && !layer.asset_types.includes(type)) ||
-          (typed && rule == null) || rule === false || rule?.enabled === false) throw new Error("Unsupported asset type");
+      if (
+        layer["supports_" + type] === false ||
+        (layer.asset_types && !layer.asset_types.includes(type)) ||
+        (typed && rule == null) ||
+        rule === false ||
+        rule?.enabled === false
+      )
+        throw new Error("Unsupported asset type");
       for (let i = 0; i < files.length; i++) {
         const mime = files[i].mimeType;
         if (!mime.startsWith(type + "/")) continue;
         const extension = { "image/jpeg": "jpg", "video/quicktime": "mov", "audio/mpeg": "mp3", "audio/mp4": "m4a" }[mime];
-        for (const formats of [rule?.formats, rule?.mime_types, layer[type + "_formats"]]) {
-          if (formats != null && (!Array.isArray(formats) || !formats.some((item) => {
-            const name = trimmed(item).toLowerCase().replace(/^\./, "");
-            return name === mime || name === mime.split("/")[1] || name === extension;
-          }))) throw new Error("Unsupported model asset format");
+        // An empty accept list adds no restrictions to the host's supported MIME types.
+        const accept = Array.isArray(rule?.accept) && !rule.accept.length ? undefined : rule?.accept;
+        for (const formats of [accept, rule?.formats, rule?.mime_types, layer[type + "_formats"]]) {
+          if (
+            formats != null &&
+            (!Array.isArray(formats) ||
+              !formats.some((item) => {
+                const name = trimmed(item).toLowerCase().replace(/^\./, "");
+                return name === mime || name === mime.split("/")[1] || name === extension;
+              }))
+          )
+            throw new Error("Unsupported model asset format");
         }
         if (files[i].size > rule?.max_size_mb * 1048576) throw new Error("Asset too large");
         if (type === "image") continue;
         const item = items[i];
-        if (rule?.min_duration_seconds != null) item.minDurationSeconds = Math.max(item.minDurationSeconds ?? 0, rule.min_duration_seconds);
-        if (rule?.max_duration_seconds != null) item.maxDurationSeconds = Math.min(item.maxDurationSeconds ?? Infinity, rule.max_duration_seconds);
+        const combined = rule?.sourcePlusGenerationDurationMax;
+        if (combined != null && (!Number.isFinite(combined) || combined <= body.seconds)) throw new Error("Invalid combined duration");
+        for (const min of [rule?.min_duration_seconds, rule?.sourceDurationMin]) {
+          if (min == null) continue;
+          if (!Number.isFinite(min) || min < 0) throw new Error("Invalid minimum duration");
+          if (min > 0) item.minDurationSeconds = Math.max(item.minDurationSeconds ?? 0, min);
+        }
+        for (const max of [rule?.max_duration_seconds, rule?.sourceDurationMax, combined == null ? null : combined - body.seconds]) {
+          if (max == null) continue;
+          if (!Number.isFinite(max) || max <= 0) throw new Error("Invalid maximum duration");
+          item.maxDurationSeconds = Math.min(item.maxDurationSeconds ?? Infinity, max);
+        }
+        const seconds = files[i].durationSeconds;
+        if (item.minDurationSeconds > item.maxDurationSeconds || seconds < item.minDurationSeconds || seconds > item.maxDurationSeconds)
+          throw new Error("Unsupported reference duration");
       }
     }
   }
@@ -434,16 +585,22 @@ export function buildSubmitRequest(ctx) {
   const files = ctx.files || [];
   if (body.asset_count !== undefined && body.asset_count !== files.length) throw new Error("asset files changed after decoding");
   const normalized = kind === "image" ? normalizeImageBody(body, ctx.model, files) : normalizeVideoBody(body, ctx.model, files);
-  const model = resolveModelID(ctx, kind, normalized.mode);
+  const requested = trimmed(ctx.upstreamModel) || trimmed(ctx.model);
+  if (!requested) throw new Error("model is required");
+  // Four fetches per hook: detail, quote, balance and either a catalog lookup or one retry.
+  const direct = modelUUID.test(requested);
+  const checks = { baseUrl: ctx.baseUrl, apiKey: ctx.apiKey, direct, retryAvailable: direct };
+  const model = direct ? requested : resolveModelID(checks, requested, kind, normalized.mode);
   if (model === "." || model === ".." || /[\\/?#%]/.test(model)) throw new Error("Invalid model ID");
   normalized.model = model;
   const path = "/v1/models/" + encodeURIComponent(model);
-  const detail = lookup(ctx, path);
-  if (detail.id !== model || detail.type !== kind || !Array.isArray(detail.modes)) throw new Error("Invalid Xiaolongbao model type or ID");
-  const mode = detail.modes.find((item) => (typeof item === "string" ? item : item?.id) === normalized.mode);
-  if (!mode) throw new Error("Unsupported Xiaolongbao " + kind + " mode");
+  const detail = lookup(checks, "模型详情", path);
+  if (detail.id !== model || detail.type !== kind || !Array.isArray(detail.modes))
+    throw new Error("小笼包[模型详情] 任务未提交：模型类型或 ID 不匹配，请检查渠道映射及图片/视频类型。");
+  const mode = selectMode(detail.modes, normalized.mode, kind);
+  if (!mode) throw unsupportedMode("小笼包[模型详情] 任务未提交：", normalized.mode, detail.modes);
+  normalized.mode = modeID(mode);
   const spec = plainObject(mode) || {};
-  const uploads = validateAssets(normalized, files, kind, detail, spec);
   for (const key of ["resolution", "aspect_ratio", "size"]) {
     const options = spec[key + "s"] || spec.capabilities?.[key + "s"] || detail[key + "s"];
     if (normalized[key] !== undefined && typeof normalized[key] !== "string") throw new Error("Unsupported " + key);
@@ -451,7 +608,8 @@ export function buildSubmitRequest(ctx) {
       const preferred = key === "aspect_ratio" ? "16:9" : spec.default_resolution || detail.default_resolution;
       normalized[key] = options.includes(preferred) ? preferred : options[0];
     }
-    if ((normalized[key] || (kind === "video" && key !== "size")) && (!Array.isArray(options) || !options.includes(normalized[key]))) throw new Error("Unsupported " + key);
+    if ((normalized[key] || (kind === "video" && key !== "size")) && (!Array.isArray(options) || !options.includes(normalized[key])))
+      throw new Error("Unsupported " + key);
   }
   if (kind === "video") {
     const durations = (spec.durations || spec.capabilities?.durations)?.[normalized.resolution];
@@ -459,13 +617,18 @@ export function buildSubmitRequest(ctx) {
     normalized.seconds = numberValue(normalized.seconds ?? durations[0], "seconds", 1, MAX_SECONDS);
     if (!durations.includes(normalized.seconds)) throw new Error("Unsupported seconds");
   }
-  const query = ["mode", "resolution", "seconds", "reference_seconds"].filter((key) => normalized[key] !== undefined)
-    .map((key) => key + "=" + encodeURIComponent(normalized[key])).join("&");
-  const quote = lookup(ctx, path + "/quote?" + query);
+  const uploads = validateAssets(normalized, files, kind, detail, spec);
+  const query = ["mode", "resolution", "seconds", "reference_seconds"]
+    .filter((key) => normalized[key] !== undefined)
+    .map((key) => key + "=" + encodeURIComponent(normalized[key]))
+    .join("&");
+  const quote = lookup(checks, "模型报价", path + "/quote?" + query);
   const credits = quote.credits_per_request;
-  if (!Number.isFinite(credits) || credits <= 0 || quote.charged === true) throw new Error("No valid Xiaolongbao price");
-  const balance = lookup(ctx, "/v1/balance");
-  if (!Number.isFinite(balance.available_credits) || balance.available_credits < credits) throw new Error("Insufficient upstream credits");
+  if (!Number.isFinite(credits) || credits <= 0 || quote.charged === true)
+    throw new Error("小笼包[模型报价] 任务未提交：上游报价无效，请核对模型、模式和规格。");
+  const balance = lookup(checks, "账户余额", "/v1/balance");
+  if (!Number.isFinite(balance.available_credits)) throw new Error("小笼包[账户余额] 任务未提交：上游未返回有效的 available_credits。");
+  if (balance.available_credits < credits) throw new Error("小笼包[账户余额] 任务未提交：上游账户积分不足，请检查渠道余额。");
   const usageData = { quote_credits: credits, billsReference: quote.bills_reference_seconds === true };
   if (kind === "video") usageData.seconds = normalized.seconds;
   if (usageData.billsReference && normalized.reference_seconds) usageData.reference_seconds = normalized.reference_seconds;
@@ -493,7 +656,8 @@ export function parseSubmitResponse(ctx, resp) {
   const taskId = trimmed(body.id || body.task_id);
   if (!taskId) throw new Error(body.error ? taskError(ctx, body) : "task_id is empty");
   const parsed = parseTaskResult(ctx, body.status || body.stage || body.error ? body : { ...body, status: "submitted" }, resp);
-  const taskData = ctx.files?.length && !body.status && !body.stage && !body.error ? { id: taskId } : { status: parsed.status, stage: parsed.state.pauseStage || undefined };
+  const taskData =
+    ctx.files?.length && !body.status && !body.stage && !body.error ? { id: taskId } : { status: parsed.status, stage: parsed.state.pauseStage || undefined };
   const result = { taskId, taskData, state: parsed.state };
   if (parsed.status === "FAILURE") {
     result.immediate = { status: "FAILURE", reason: parsed.reason, progress: "100%" };
@@ -512,7 +676,7 @@ function countValidImages(images) {
   let count = 0;
   for (const image of images) {
     const item = plainObject(image);
-    if (!item || (!Number.isInteger(item.index) || item.index < 0) && !trimmed(item.download_url || item.url || item.b64_json)) return undefined;
+    if (!item || ((!Number.isInteger(item.index) || item.index < 0) && !trimmed(item.download_url || item.url || item.b64_json))) return undefined;
     count += 1;
   }
   return count;
@@ -522,7 +686,8 @@ export function extractUsage(ctx) {
   const request = ctx.usageData || ctx.requestBody || {};
   const facts = {};
   if (actionKind(ctx.action) === "image") facts.image_count = 1;
-  else if (request.seconds !== undefined || request.duration !== undefined) facts.seconds = numberValue(request.seconds ?? request.duration, "seconds", 1, MAX_SECONDS);
+  else if (request.seconds !== undefined || request.duration !== undefined)
+    facts.seconds = numberValue(request.seconds ?? request.duration, "seconds", 1, MAX_SECONDS);
   // Legacy ratios are multiplied together. The quote is already a per-request total.
   if (ctx.usagePurpose === "facts" && ctx.usageData) {
     facts.quote_credits = request.quote_credits;
@@ -538,7 +703,8 @@ export function extractUsageOnComplete(task, taskResult, body) {
   if (imageCount !== undefined) facts.image_count = imageCount;
   const seconds = value.seconds ?? value.duration;
   if (Number.isInteger(seconds) && seconds >= 1 && seconds <= MAX_SECONDS) facts.seconds = seconds;
-  if (task.state?.usage?.billsReference && Number.isInteger(value.reference_seconds) && value.reference_seconds >= 1 && value.reference_seconds <= MAX_SECONDS) facts.reference_seconds = value.reference_seconds;
+  if (task.state?.usage?.billsReference && Number.isInteger(value.reference_seconds) && value.reference_seconds >= 1 && value.reference_seconds <= MAX_SECONDS)
+    facts.reference_seconds = value.reference_seconds;
   return facts;
 }
 

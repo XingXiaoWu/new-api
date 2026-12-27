@@ -2,6 +2,7 @@ package plugins_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -151,8 +152,8 @@ func TestXiaolongbaoFetchModels(t *testing.T) {
 		for _, tc := range []struct{ model, mode, wantID, wantErr string }{
 			{"v", "first_last_frame", "v", ""},
 			{"v2", "text", "v2", ""},
-			{"v", "text", "", "Unsupported Xiaolongbao video mode"},
-			{"快速方案", "text", "", "Ambiguous"},
+			{"v", "text", "", "模型不支持当前 mode"},
+			{"快速方案", "text", "", "同名模型"},
 			{"Muse / 快速方案（Muse，极速）", "first_last_frame", "v", ""},
 			{"Muse，极速 [v]", "first_last_frame", "v", ""},
 		} {
@@ -218,11 +219,11 @@ func TestXiaolongbaoResolveModel(t *testing.T) {
 		{"Muse 视频", "video", video, 200, videoID, ""},
 		{"快速方案", "video", video, 200, videoID, ""},
 		{"Muse 视频 [" + videoID + "]", "video", duplicate, 200, videoID, ""},
-		{"Muse 视频", "video", duplicate, 200, "", "Ambiguous"},
-		{"旧名称 [" + videoID + "]", "video", video, 200, "", "Unknown"},
-		{"误返视频", "image", `{"data":[{"id":"v","type":"video","name":"误返视频"}]}`, 200, "", "No usable Xiaolongbao image models at https://api.xiaolongbao.ltd/developer/v1/models?type=image"},
+		{"Muse 视频", "video", duplicate, 200, "", "同名模型"},
+		{"旧名称 [" + videoID + "]", "video", video, 200, "", "找不到对应的"},
+		{"误返视频", "image", `{"data":[{"id":"v","type":"video","name":"误返视频"}]}`, 200, "", "没有可用的 image 模型"},
 		{"画图模型", "image", `{"code":"INVALID_API_KEY"}`, 401, "", "INVALID_API_KEY"},
-		{"未知", "image", image, 200, "", "Unknown"},
+		{"未知", "image", image, 200, "", "找不到对应的"},
 		{"画图模型", "image", `{"error":"unavailable"}`, 503, "", "HTTP 503"},
 	} {
 		t.Run(tc.model, func(t *testing.T) {
@@ -240,6 +241,8 @@ func TestXiaolongbaoResolveModel(t *testing.T) {
 			})
 			if tc.wantError != "" {
 				require.ErrorContains(t, err, tc.wantError)
+				assert.ErrorContains(t, err, "模型列表")
+				assert.NotContains(t, err.Error(), plugin.Meta.BaseURL)
 			} else {
 				require.NoError(t, err)
 				got := decodeXiaolongbaoValue(t, value)
@@ -254,6 +257,68 @@ func TestXiaolongbaoResolveModel(t *testing.T) {
 			assert.Equal(t, "GET", requests[0].Method)
 			assert.Equal(t, plugin.Meta.BaseURL+"/v1/models?type="+tc.kind, requests[0].URL)
 			assert.Equal(t, "Bearer key", requests[0].Headers["Authorization"])
+		})
+	}
+}
+
+func TestXiaolongbaoPreflight(t *testing.T) {
+	plugin := newXiaolongbaoPlugin(t)
+	const id = "07808a0f-c8ad-4e2e-8423-d7add3a9db2f"
+	const timeout = "net/http: TLS handshake timeout"
+	for _, tc := range []struct {
+		name, model string
+		fail        map[int]string
+		calls       int
+		want        []string
+	}{
+		{"retry detail once", id, map[int]string{1: timeout}, 4, nil},
+		{"persistent TLS failure", id, map[int]string{1: timeout, 2: timeout}, 2, []string{"模型详情", "TLS 握手超时", "已重试 1 次", "渠道代理"}},
+		{"shared retry", id, map[int]string{1: timeout, 3: timeout}, 3, []string{"模型报价", "重试次数已用完"}},
+		{"balance retry", id, map[int]string{3: "connection reset by peer"}, 4, nil},
+		{"alias needs all four calls", "alias", map[int]string{1: timeout}, 1, []string{"模型列表", "未重试", "UUID"}},
+		{"spent time budget", id, map[int]string{2: "utils.fetch to private.invalid ran past the 30s of requests per hook call"}, 2, []string{"模型报价", "累计超时"}},
+		{"DNS failure", id, map[int]string{2: "lookup private.invalid: no such host"}, 2, []string{"模型报价", "DNS"}},
+		{"invalid response", id, map[int]string{3: "html"}, 3, []string{"账户余额", "JSON"}},
+		{"rate limited", id, map[int]string{2: "429"}, 2, []string{"模型报价", "HTTP 429", "限流"}},
+		{"certificate failure", id, map[int]string{1: "x509: certificate has expired"}, 1, []string{"模型详情", "证书"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			ctx := jsplugin.WithFetcher(t.Context(), func(ctx context.Context, req jsplugin.FetchRequest) (jsplugin.FetchResponse, error) {
+				assert.Equal(t, http.MethodGet, req.Method)
+				calls = append(calls, req.URL)
+				switch failure := tc.fail[len(calls)]; failure {
+				case "":
+					return mockXiaolongbao(ctx, req)
+				case "429":
+					return jsplugin.FetchResponse{Status: 429, Body: []byte(`{"error":"private.invalid"}`)}, nil
+				case "html":
+					return jsplugin.FetchResponse{Status: 200, Body: []byte(`<html>private.invalid</html>`)}, nil
+				default:
+					return jsplugin.FetchResponse{}, errors.New(failure)
+				}
+			})
+			value, err := plugin.Engine.Call(ctx, "buildSubmitRequest", map[string]any{
+				"baseUrl": "https://private.invalid", "apiKey": "secret-value", "model": tc.model, "action": "text_to_video", "requestBody": map[string]any{"prompt": "cat"},
+			})
+			require.Len(t, calls, tc.calls)
+			if tc.want == nil {
+				require.NoError(t, err)
+				built := decodeXiaolongbaoValue(t, value)
+				assert.Equal(t, "https://private.invalid/v1/videos", built["url"])
+				assert.Equal(t, "POST", built["method"])
+				assert.Equal(t, 10.0, built["usageData"].(map[string]any)["quote_credits"])
+				for i := range tc.fail {
+					assert.Equal(t, calls[i-1], calls[i])
+				}
+				return
+			}
+			require.ErrorContains(t, err, "未提交")
+			for _, part := range tc.want {
+				assert.ErrorContains(t, err, part)
+			}
+			assert.NotContains(t, err.Error(), "private.invalid")
+			assert.NotContains(t, err.Error(), "secret-value")
 		})
 	}
 }
@@ -379,7 +444,7 @@ func TestXiaolongbaoRejectsInvalidSpecBeforeSubmission(t *testing.T) {
 		files      []map[string]any
 		want       string
 	}{
-		{image, "text_to_video", nil, nil, "model type"},
+		{image, "text_to_video", nil, nil, "模型类型或 ID 不匹配"},
 		{video, "text_to_video", map[string]any{"mode": "unknown"}, nil, "mode"},
 		{video, "text_to_video", map[string]any{"aspect_ratio": "4:3"}, nil, "aspect_ratio"},
 		{video, "text_to_video", map[string]any{"resolution": "4k"}, nil, "resolution"},
@@ -406,9 +471,9 @@ func TestXiaolongbaoQuoteAndReferenceUsage(t *testing.T) {
 	plugin := newXiaolongbaoPlugin(t)
 	request := map[string]any{"baseUrl": "https://api.xiaolongbao.ltd/developer", "action": "reference_to_video", "model": "07808a0f-c8ad-4e2e-8423-d7add3a9db2f", "requestBody": map[string]any{"asset_ids": []string{"video"}, "reference_seconds": 3}}
 	for _, tc := range []struct{ path, reply, want string }{
-		{"/quote?", `{"credits_per_request":null}`, "No valid"},
-		{"/quote?", `{"credits_per_request":0}`, "No valid"},
-		{"/balance", `{"available_credits":9}`, "Insufficient"},
+		{"/quote?", `{"credits_per_request":null}`, "上游报价无效"},
+		{"/quote?", `{"credits_per_request":0}`, "上游报价无效"},
+		{"/balance", `{"available_credits":9}`, "上游账户积分不足"},
 		{"", "", ""},
 	} {
 		ctx := jsplugin.WithFetcher(t.Context(), func(ctx context.Context, req jsplugin.FetchRequest) (jsplugin.FetchResponse, error) {
@@ -473,5 +538,95 @@ func TestXiaolongbaoFailureAndAuthenticatedArtifacts(t *testing.T) {
 		content := callXiaolongbao(t, plugin, []string{"buildContentRequest"}, ctx)
 		assert.Equal(t, "https://api.xiaolongbao.ltd/developer/v1"+tc.path, content["url"])
 		assert.Equal(t, "Bearer test-key", content["headers"].(map[string]any)["Authorization"])
+	}
+}
+
+func TestXiaolongbaoCanvasReferencePreflight(t *testing.T) {
+	plugin := newXiaolongbaoPlugin(t)
+	const alias = "次-sd2.6-满血-1"
+	const id = "671e7cca-513f-4cd4-afe3-bec4c8821699"
+	const base = "https://example.invalid/developer"
+	const detail = `{"id":"` + id + `","type":"video","modes":[{"id":"references","resolutions":["720p"],"durations":{"720p":[4]},"aspect_ratios":["16:9"],
+        "assets":{"image":{"min":0,"max":30,"accept":["image/jpeg","image/png","image/webp"]},"video":{"min":0,"max":10,"accept":[],"sourceDurationMin":2,"sourceDurationMax":30,"sourcePlusGenerationDurationMax":25}},
+        "capabilities":{"material_min":0,"material_max":50}}]}`
+	for _, tc := range []struct {
+		name             string
+		duration         float64
+		claimed, wantErr string
+	}{
+		{"png", 0, "", ""}, {"mixed", 6.25, "", ""},
+		{"mismatch", 6.25, "6", "Invalid reference_seconds"}, {"unknown", -1, "5", "missing measured"},
+		{"short", 1.5, "", "Unsupported reference duration"}, {"combined", 21.1, "", "Unsupported reference duration"},
+		{"gif", 0, "", "Unsupported model asset format"}, {"frame", 0, "", "不支持当前 mode=reference"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := []map[string]any{{"field": "assets", "ref": "image", "mimeType": "image/png", "size": 128}}
+			fields := map[string][]string{"model": {alias}, "prompt": {"landscape"}, "mode": {"reference"}, "seconds": {"4"}, "aspect_ratio": {"16:9"}, "resolution": {"720p"}, "asset_count": {"1"}}
+			if tc.name == "gif" {
+				files[0]["mimeType"] = "image/gif"
+			}
+			if tc.duration != 0 {
+				clip := map[string]any{"field": "assets", "ref": "clip", "mimeType": "video/mp4", "size": 200}
+				if tc.duration > 0 {
+					clip["durationSeconds"] = tc.duration
+				}
+				files = append(files, clip)
+				fields["asset_count"] = []string{"2"}
+			}
+			if tc.claimed != "" {
+				fields["reference_seconds"] = []string{tc.claimed}
+			}
+			decoded := callXiaolongbao(t, plugin, []string{"protocols", "openai_video", "decodeRequest"}, map[string]any{
+				"model": alias, "body": map[string]any{"kind": "multipart", "files": files, "fields": fields},
+			})
+			decoded["files"], decoded["upstreamModel"], decoded["publicTaskId"], decoded["baseUrl"] = files, id, "task-001", base
+			path := base + "/v1/models/" + id
+			quote := path + "/quote?mode=references&resolution=720p&seconds=4"
+			if tc.duration != 0 {
+				quote += "&reference_seconds=7"
+			}
+			var calls []string
+			ctx := jsplugin.WithFetcher(t.Context(), func(_ context.Context, req jsplugin.FetchRequest) (jsplugin.FetchResponse, error) {
+				calls = append(calls, req.URL)
+				assert.Equal(t, http.MethodGet, req.Method)
+				var response string
+				switch req.URL {
+				case path:
+					response = detail
+					if tc.name == "frame" {
+						response = strings.Replace(detail, `"references"`, `"first_frame"`, 1)
+					}
+				case quote:
+					response = `{"credits_per_request":52,"bills_reference_seconds":false,"charged":false}`
+				case base + "/v1/balance":
+					response = `{"available_credits":52}`
+				default:
+					return jsplugin.FetchResponse{}, errors.New("unexpected preflight URL")
+				}
+				return jsplugin.FetchResponse{Status: 200, Body: []byte(response)}, nil
+			})
+			value, err := plugin.Engine.Call(ctx, "buildSubmitRequest", decoded)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				assert.Equal(t, []string{path}, calls)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, []string{path, quote, base + "/v1/balance"}, calls)
+			built := decodeXiaolongbaoValue(t, value)
+			assert.Equal(t, base+"/v1/videos", built["url"])
+			assert.Equal(t, map[string]any{"prompt": "landscape", "mode": "references", "model": id, "seconds": 4.0, "resolution": "720p", "aspect_ratio": "16:9"}, built["body"])
+			assert.Equal(t, map[string]any{"seconds": 4.0, "quote_credits": 52.0, "billsReference": false}, built["usageData"])
+			expected := []any{map[string]any{"fileRef": "image", "path": "/v1/assets?type=image%2Fpng"}}
+			if tc.duration > 0 {
+				expected = append(expected, map[string]any{"fileRef": "clip", "path": "/v1/assets?type=video%2Fmp4", "minDurationSeconds": 2.0, "maxDurationSeconds": 21.0})
+			}
+			assert.Equal(t, map[string]any{"idField": "asset_ids", "items": expected}, built["uploads"])
+			key := built["headers"].(map[string]any)["Idempotency-Key"]
+			require.NotEmpty(t, key)
+			again, err := plugin.Engine.Call(ctx, "buildSubmitRequest", decoded)
+			require.NoError(t, err)
+			assert.Equal(t, key, decodeXiaolongbaoValue(t, again)["headers"].(map[string]any)["Idempotency-Key"])
+		})
 	}
 }
