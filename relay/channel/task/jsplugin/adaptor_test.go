@@ -3054,9 +3054,12 @@ func TestXiaolongbaoMultipartLifecycle(t *testing.T) {
 			media := []string{"image/png", "image/gif"}
 			request := map[string]any{"prompt": "hello", "mode": tc.mode}
 			if tc.mode == "reference" {
-				files = []string{"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41", "RIFF\x24\x00\x00\x00WAVEfmt "}
+				// Minimal movie header: timescale 1000, duration 7000 ticks.
+				movie := "\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41" +
+					"\x00\x00\x00\x74moov\x00\x00\x00\x6cmvhd" + strings.Repeat("\x00", 12) +
+					"\x00\x00\x03\xe8\x00\x00\x1b\x58" + strings.Repeat("\x00", 80)
+				files = []string{movie, "RIFF\x24\x00\x00\x00WAVEfmt "}
 				media = []string{"video/mp4", "audio/wav"}
-				request["reference_seconds"] = 7
 			}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				assert.Equal(t, "Bearer secret", r.Header.Get("Authorization"))

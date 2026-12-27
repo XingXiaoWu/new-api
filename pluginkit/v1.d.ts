@@ -58,7 +58,7 @@ declare global {const utils: HostUtils;}
 export type SigningInput = string | ArrayBuffer | ArrayBufferView;
 /** Lowercase hex, padded base64, unpadded base64url, or an ArrayBuffer. */
 export type DigestEncoding = "hex" | "base64" | "base64url" | "bytes";
-export type FileReference = Readonly<{ref: string; field: string; filename: string; mimeType: string; size: number}>;
+export type FileReference = Readonly<{ref: string; field: string; filename: string; mimeType: string; size: number; durationSeconds?: number}>;
 export type FilePlaceholder = Readonly<{__fileRef: string; encoding: "base64" | "dataUrl"; mimeType?: string; maxBytes?: number}>;
 export type DecodedBody =
   | Readonly<{kind: "json"; value: JSONValue}>

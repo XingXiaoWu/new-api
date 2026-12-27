@@ -65,6 +65,7 @@ func orderedUploadFiles(c *gin.Context) ([]map[string]any, error) {
 	form := multipart.NewReader(reader, params["boundary"])
 	files := make([]map[string]any, 0)
 	indices := map[string]int{}
+	var seekable *multipart.Form
 	for {
 		part, err := form.NextPart()
 		if err == io.EOF {
@@ -114,9 +115,49 @@ func orderedUploadFiles(c *gin.Context) ([]map[string]any, error) {
 			return nil, errors.New("invalid reference file size")
 		}
 		field := part.FormName()
-		files = append(files, map[string]any{"ref": pluginruntime.FileReference(field, indices[field]), "field": field, "filename": part.FileName(), "mimeType": media, "size": size})
+		metadata := map[string]any{"ref": pluginruntime.FileReference(field, indices[field]), "field": field, "filename": part.FileName(), "mimeType": media, "size": size}
+		// Quotes can depend on input duration before reservation. Only materialize
+		// seekable files for video; never copy client-supplied duration fields.
+		if strings.HasPrefix(media, "video/") && mediaExtensions[media] != "" {
+			if seekable == nil {
+				seekable, err = common.ParseMultipartFormReusable(c)
+				if err != nil {
+					return nil, err
+				}
+				defer seekable.RemoveAll()
+			}
+			parts := seekable.File[field]
+			if indices[field] >= len(parts) || parts[indices[field]].Size != size {
+				return nil, errors.New("invalid video reference")
+			}
+			if seconds := videoDuration(c.Request.Context(), parts[indices[field]], media); seconds > 0 && !math.IsInf(seconds, 0) {
+				metadata["durationSeconds"] = seconds
+			}
+		}
+		files = append(files, metadata)
 		indices[field]++
 	}
+}
+
+func videoDuration(ctx context.Context, file *multipart.FileHeader, media string) float64 {
+	stream, err := file.Open()
+	if err != nil {
+		return 0
+	}
+	defer stream.Close()
+	if media == "video/webm" {
+		detected, seconds := inspectWebM(stream, file.Size)
+		if detected == media {
+			return seconds
+		}
+		return 0
+	}
+	// MP4 and QuickTime both store the movie duration in mvhd.
+	seconds, err := common.GetAudioDuration(ctx, stream, ".mp4")
+	if err != nil {
+		return 0
+	}
+	return seconds
 }
 
 // PrepareTaskAssets is called only on the reserved submit attempt, not by
@@ -201,13 +242,12 @@ func (a *TaskAdaptor) PrepareTaskAssets(c *gin.Context, info *relaycommon.RelayI
 			return false, uploadFailure(400, "asset %d media type mismatch", i+1)
 		}
 		if item.MinDurationSeconds != nil || item.MaxDurationSeconds != nil {
-			if ext != "webm" {
+			if strings.HasPrefix(mediaType, "video/") {
+				duration, _ = metadata["durationSeconds"].(float64)
+			} else if ext != "webm" {
 				stream, err := file.Open()
 				if err != nil {
 					return false, uploadFailure(400, "cannot read asset %d", i+1)
-				}
-				if ext == "mov" {
-					ext = "mp4"
 				}
 				duration, err = common.GetAudioDuration(c.Request.Context(), stream, "."+ext)
 				stream.Close()
