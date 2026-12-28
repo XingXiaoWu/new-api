@@ -62,6 +62,8 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { toIntlLocale } from '@/i18n/languages'
+import { formatBytes } from '@/lib/format'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 
@@ -207,21 +209,7 @@ function MediaFailure(props: { onRetry: () => void }) {
   )
 }
 
-async function downloadVideoArtifact(artifact: TaskArtifact) {
-  const response = await fetch(artifact.content_url, {
-    credentials: 'omit',
-    referrerPolicy: 'no-referrer',
-  })
-  if (response.status !== 200) throw new Error('video_download_failed')
-
-  const blob = await response.blob()
-  const mime = (blob.type || artifact.mime_type || '').split(';')[0]
-  if (
-    !blob.size ||
-    (mime && !mime.startsWith('video/') && mime !== 'application/octet-stream')
-  ) {
-    throw new Error('invalid_video_download')
-  }
+function videoFilename(key: string, mime?: string) {
   const extensions: Record<string, string> = {
     'video/webm': 'webm',
     'video/quicktime': 'mov',
@@ -229,13 +217,87 @@ async function downloadVideoArtifact(artifact: TaskArtifact) {
     'video/x-msvideo': 'avi',
     'video/ogg': 'ogv',
   }
-  const extension = extensions[mime] ?? 'mp4'
+  const extension = extensions[mime ?? ''] ?? 'mp4'
+  return /\.(mp4|webm|mov|mkv|avi|ogv)$/i.test(key)
+    ? key
+    : `${key}.${extension}`
+}
+
+async function downloadVideoArtifact(
+  artifact: TaskArtifact,
+  onProgress: (bytes: number) => void
+) {
+  const browser = window as Window & {
+    showSaveFilePicker?: (options: {
+      suggestedName: string
+    }) => Promise<FileSystemFileHandle>
+  }
+  let file: FileSystemFileHandle | undefined
+  if (browser.showSaveFilePicker && window.top === window) {
+    try {
+      file = await browser.showSaveFilePicker({
+        suggestedName: videoFilename(artifact.key, artifact.mime_type),
+      })
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return
+      throw error
+    }
+  }
+  const response = await fetch(artifact.content_url, {
+    credentials: 'omit',
+    referrerPolicy: 'no-referrer',
+  })
+  const mime = (
+    response.headers.get('Content-Type') ||
+    artifact.mime_type ||
+    ''
+  )
+    .split(';')[0]
+    .trim()
+    .toLowerCase()
+  if (
+    response.status !== 200 ||
+    !response.body ||
+    (mime && !mime.startsWith('video/') && mime !== 'application/octet-stream')
+  ) {
+    await response.body?.cancel()
+    throw new Error('invalid_video_download')
+  }
+  let received = 0
+  let nextUpdate = 0
+  const stream = response.body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        received += chunk.byteLength
+        const now = performance.now()
+        if (now >= nextUpdate) {
+          onProgress(received)
+          nextUpdate = now + 200
+        }
+        controller.enqueue(chunk)
+      },
+      flush() {
+        if (!received) throw new Error('empty_video_download')
+      },
+    })
+  )
+  if (file) {
+    const writable = await file
+      .createWritable()
+      .catch(async (error: unknown) => {
+        await stream.cancel()
+        throw error
+      })
+    await stream.pipeTo(writable)
+    return
+  }
+  const blob = await new Response(stream, {
+    headers: { 'Content-Type': mime },
+  }).blob()
   const link = document.createElement('a')
   const objectUrl = URL.createObjectURL(blob)
   link.href = objectUrl
-  link.download = artifact.key.toLowerCase().endsWith(`.${extension}`)
-    ? artifact.key
-    : `${artifact.key}.${extension}`
+  link.download = videoFilename(artifact.key, mime)
   document.body.append(link)
   try {
     link.click()
@@ -246,8 +308,9 @@ async function downloadVideoArtifact(artifact: TaskArtifact) {
 }
 
 function TaskArtifactCard(props: { artifact: TaskArtifact }) {
-  const { t } = useTranslation()
-  const [downloading, setDownloading] = useState(false)
+  const { t, i18n } = useTranslation()
+  const [received, setReceived] = useState<number | null>(null)
+  const downloading = received !== null
   const isVideo = props.artifact.type === 'video'
   const [mediaFailed, setMediaFailed] = useState(false)
   const [mediaRevision, setMediaRevision] = useState(0)
@@ -255,13 +318,13 @@ function TaskArtifactCard(props: { artifact: TaskArtifact }) {
   const isVisualArtifact = props.artifact.type === 'image' || isVideo
 
   async function handleVideoDownload() {
-    setDownloading(true)
+    setReceived(0)
     try {
-      await downloadVideoArtifact(props.artifact)
+      await downloadVideoArtifact(props.artifact, setReceived)
     } catch {
       toast.error(t('Failed to load artifacts'))
     } finally {
-      setDownloading(false)
+      setReceived(null)
     }
   }
 
@@ -349,6 +412,11 @@ function TaskArtifactCard(props: { artifact: TaskArtifact }) {
             />
           )}
           {t('Download')}
+          {received !== null && received > 0 && (
+            <span className='tabular-nums'>
+              {formatBytes(received, toIntlLocale(i18n.language))}
+            </span>
+          )}
         </Button>
       </CardFooter>
     </Card>

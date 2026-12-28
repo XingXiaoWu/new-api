@@ -77,6 +77,59 @@ describe('task artifacts cell', () => {
       'https://gateway.example/v1/tasks/task-public/artifacts/video/content?access=mock',
   }
 
+  test('chooses the destination before requesting video bytes and writes before the response ends', async () => {
+    const user = userEvent.setup()
+    let resolve!: (handle: FileSystemFileHandle) => void
+    const promise = new Promise<FileSystemFileHandle>((choose) => {
+      resolve = choose
+    })
+    const pick = vi.fn(() => promise)
+    vi.stubGlobal('showSaveFilePicker', pick)
+    const write = vi.fn()
+    const close = vi.fn()
+    const destination = new WritableStream({ write, close })
+    const source = new TransformStream<Uint8Array, Uint8Array>()
+    const writer = source.writable.getWriter()
+    const request = vi.fn().mockResolvedValue(
+      new Response(source.readable, {
+        headers: { 'Content-Type': 'video/mp4' },
+      })
+    )
+    vi.stubGlobal('fetch', request)
+    renderCell(taskLog({ action: 'text_to_video' }), [video])
+    await user.click(screen.getByRole('button', { name: 'Artifacts' }))
+    const button = screen.getByRole('button', { name: 'Download' })
+    await user.click(button)
+    expect(pick).toHaveBeenCalledWith({ suggestedName: 'video.mp4' })
+    expect(request).not.toHaveBeenCalled()
+    resolve({ createWritable: async () => destination } as FileSystemFileHandle)
+    await writer.write(new Uint8Array([1, 2, 3]))
+    await waitFor(() => expect(write).toHaveBeenCalledTimes(1))
+    expect(close).not.toHaveBeenCalled()
+    expect(button).toBeDisabled()
+    await writer.close()
+    await waitFor(() => expect(button).toBeEnabled())
+    expect(close).toHaveBeenCalledOnce()
+  })
+
+  test('cancelling the save dialog makes no download request', async () => {
+    const user = userEvent.setup()
+    const request = vi.fn()
+    vi.stubGlobal('fetch', request)
+    vi.stubGlobal(
+      'showSaveFilePicker',
+      vi.fn().mockRejectedValue(new DOMException('Cancelled', 'AbortError'))
+    )
+    const error = vi.spyOn(toast, 'error')
+    renderCell(taskLog({ action: 'text_to_video' }), [video])
+    await user.click(screen.getByRole('button', { name: 'Artifacts' }))
+    const button = screen.getByRole('button', { name: 'Download' })
+    await user.click(button)
+    expect(button).toBeEnabled()
+    expect(request).not.toHaveBeenCalled()
+    expect(error).not.toHaveBeenCalled()
+  })
+
   test('video preview stays in the dialog and Download saves the bytes without opening a tab', async () => {
     const user = userEvent.setup()
     const request = vi.fn().mockResolvedValue(
