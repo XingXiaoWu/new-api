@@ -29,6 +29,7 @@ import { HugeiconsIcon } from '@hugeicons/react'
 import { useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
 
 import { Dialog } from '@/components/dialog'
 import {
@@ -206,13 +207,63 @@ function MediaFailure(props: { onRetry: () => void }) {
   )
 }
 
+async function downloadVideoArtifact(artifact: TaskArtifact) {
+  const response = await fetch(artifact.content_url, {
+    credentials: 'omit',
+    referrerPolicy: 'no-referrer',
+  })
+  if (response.status !== 200) throw new Error('video_download_failed')
+
+  const blob = await response.blob()
+  const mime = (blob.type || artifact.mime_type || '').split(';')[0]
+  if (
+    !blob.size ||
+    (mime && !mime.startsWith('video/') && mime !== 'application/octet-stream')
+  ) {
+    throw new Error('invalid_video_download')
+  }
+  const extensions: Record<string, string> = {
+    'video/webm': 'webm',
+    'video/quicktime': 'mov',
+    'video/x-matroska': 'mkv',
+    'video/x-msvideo': 'avi',
+    'video/ogg': 'ogv',
+  }
+  const extension = extensions[mime] ?? 'mp4'
+  const link = document.createElement('a')
+  const objectUrl = URL.createObjectURL(blob)
+  link.href = objectUrl
+  link.download = artifact.key.toLowerCase().endsWith(`.${extension}`)
+    ? artifact.key
+    : `${artifact.key}.${extension}`
+  document.body.append(link)
+  try {
+    link.click()
+  } finally {
+    link.remove()
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
+  }
+}
+
 function TaskArtifactCard(props: { artifact: TaskArtifact }) {
   const { t } = useTranslation()
+  const [downloading, setDownloading] = useState(false)
+  const isVideo = props.artifact.type === 'video'
   const [mediaFailed, setMediaFailed] = useState(false)
   const [mediaRevision, setMediaRevision] = useState(0)
   const icon = artifactIcon(props.artifact.type)
-  const isVisualArtifact =
-    props.artifact.type === 'image' || props.artifact.type === 'video'
+  const isVisualArtifact = props.artifact.type === 'image' || isVideo
+
+  async function handleVideoDownload() {
+    setDownloading(true)
+    try {
+      await downloadVideoArtifact(props.artifact)
+    } catch {
+      toast.error(t('Failed to load artifacts'))
+    } finally {
+      setDownloading(false)
+    }
+  }
 
   let cardContent = (
     <div
@@ -274,21 +325,29 @@ function TaskArtifactCard(props: { artifact: TaskArtifact }) {
         <Button
           variant='outline'
           size='sm'
-          nativeButton={false}
+          disabled={downloading}
+          aria-busy={downloading}
+          onClick={isVideo ? handleVideoDownload : undefined}
           render={
-            <a
-              href={props.artifact.content_url}
-              download={props.artifact.key}
-              target='_blank'
-              rel='noopener noreferrer'
-            />
+            isVideo ? undefined : (
+              <a
+                href={props.artifact.content_url}
+                download={props.artifact.key}
+                target='_blank'
+                rel='noopener noreferrer'
+              />
+            )
           }
         >
-          <HugeiconsIcon
-            icon={Download01Icon}
-            strokeWidth={2}
-            data-icon='inline-start'
-          />
+          {downloading ? (
+            <Spinner data-icon='inline-start' />
+          ) : (
+            <HugeiconsIcon
+              icon={Download01Icon}
+              strokeWidth={2}
+              data-icon='inline-start'
+            />
+          )}
           {t('Download')}
         </Button>
       </CardFooter>

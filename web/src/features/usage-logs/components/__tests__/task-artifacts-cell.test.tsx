@@ -17,10 +17,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen } from '@testing-library/react'
-import { describe, expect, test } from 'vitest'
+import { render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { toast } from 'sonner'
+import { afterEach, describe, expect, test, vi } from 'vitest'
 
-import type { TaskLog } from '../../types'
+import type { TaskArtifact, TaskLog } from '../../types'
 import { TaskArtifactsCell } from '../task-artifacts'
 
 function taskLog(overrides: Partial<TaskLog> = {}): TaskLog {
@@ -46,10 +48,15 @@ function taskLog(overrides: Partial<TaskLog> = {}): TaskLog {
   }
 }
 
-function renderCell(log: TaskLog) {
+function renderCell(log: TaskLog, artifacts?: TaskArtifact[]) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
+  if (artifacts) {
+    queryClient.setQueryData(['usage-logs', 'task-artifacts', log.task_id], {
+      artifacts,
+    })
+  }
   return render(
     <QueryClientProvider client={queryClient}>
       <TaskArtifactsCell log={log} />
@@ -58,6 +65,80 @@ function renderCell(log: TaskLog) {
 }
 
 describe('task artifacts cell', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  })
+
+  const video: TaskArtifact = {
+    key: 'video',
+    type: 'video',
+    content_url:
+      'https://gateway.example/v1/tasks/task-public/artifacts/video/content?access=mock',
+  }
+
+  test('video preview stays in the dialog and Download saves the bytes without opening a tab', async () => {
+    const user = userEvent.setup()
+    const request = vi.fn().mockResolvedValue(
+      new Response('video bytes', {
+        headers: { 'Content-Type': 'video/mp4' },
+      })
+    )
+    vi.stubGlobal('fetch', request)
+    const createObjectURL = vi.fn(() => 'blob:video-download')
+    vi.stubGlobal(
+      'URL',
+      Object.assign(class extends URL {}, {
+        createObjectURL,
+        revokeObjectURL: vi.fn(),
+      })
+    )
+    const click = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {})
+    renderCell(taskLog({ action: 'text_to_video' }), [video])
+    await user.click(screen.getByRole('button', { name: 'Artifacts' }))
+    const preview = screen.getByRole('dialog').querySelector('video')
+    expect(preview).toHaveAttribute('src', video.content_url)
+    expect(request).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('button', { name: 'Download' }))
+    await waitFor(() => expect(click).toHaveBeenCalledTimes(1))
+    expect(request).toHaveBeenCalledWith(video.content_url, {
+      credentials: 'omit',
+      referrerPolicy: 'no-referrer',
+    })
+    expect(createObjectURL).toHaveBeenCalledWith(
+      expect.objectContaining({ size: 11, type: 'video/mp4' })
+    )
+    expect(click.mock.contexts[0]).toMatchObject({
+      download: 'video.mp4',
+      href: 'blob:video-download',
+      target: '',
+    })
+    expect(preview).toBeInTheDocument()
+  })
+
+  test('a failed video download can be retried without navigating or saving an error page', async () => {
+    const user = userEvent.setup()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(new Response('expired', { status: 403 }))
+    )
+    const error = vi.spyOn(toast, 'error')
+    const click = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {})
+    renderCell(taskLog({ action: 'text_to_video' }), [video])
+    await user.click(screen.getByRole('button', { name: 'Artifacts' }))
+    const download = screen.getByRole('button', { name: 'Download' })
+    await user.click(download)
+    await waitFor(() =>
+      expect(error).toHaveBeenCalledWith('Failed to load artifacts')
+    )
+    expect(download).toBeEnabled()
+    expect(click).not.toHaveBeenCalled()
+  })
+
   test('given a synchronous result the gateway did not retain, a hint replaces the artifacts button', () => {
     renderCell(taskLog({ result_discarded: true }))
 
