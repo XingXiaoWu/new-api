@@ -30,6 +30,7 @@ type Pricing struct {
 	BillingPluginVariants  []PricingPluginVariant               `json:"billing_plugin_variants,omitempty"`
 	ModelName              string                               `json:"model_name"`
 	Description            string                               `json:"description,omitempty"`
+	Remark                 string                               `json:"remark,omitempty"`
 	Icon                   string                               `json:"icon,omitempty"`
 	Tags                   string                               `json:"tags,omitempty"`
 	VendorID               int                                  `json:"vendor_id,omitempty"`
@@ -376,6 +377,9 @@ func updatePricing() {
 				continue
 			}
 			pricing.Description = meta.Description
+			if meta.Remark != nil && strings.TrimSpace(*meta.Remark) != "" {
+				pricing.Remark = *meta.Remark
+			}
 			pricing.Icon = meta.Icon
 			pricing.Tags = meta.Tags
 			pricing.VendorID = meta.VendorID

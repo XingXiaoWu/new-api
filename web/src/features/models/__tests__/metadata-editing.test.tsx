@@ -44,6 +44,7 @@ const model = {
   id: 7,
   model_name: 'example-model',
   description: 'Original',
+  remark: '**Original remark**',
   status: 1,
   sync_official: 1,
   name_rule: 0,
@@ -521,6 +522,10 @@ describe('metadata editing', () => {
     expect(vendorInput).toHaveValue('Another vendor')
     await user.clear(description)
     await user.type(description, 'Updated metadata')
+    const remark = screen.getByLabelText('Remark')
+    expect(remark).toHaveValue('**Original remark**')
+    await user.clear(remark)
+    await user.type(remark, '**Updated** <em>remark</em>')
     await user.click(
       screen.getByRole('button', { name: /Update Model|Save metadata/ })
     )
@@ -531,6 +536,7 @@ describe('metadata editing', () => {
     expect(put.mock.calls.every(([url]) => url === '/api/models/')).toBe(true)
     expect(put.mock.calls[0][1]).toMatchObject({
       description: 'Updated metadata',
+      remark: '**Updated** <em>remark</em>',
       icon: '',
       model_name: 'example-model',
       vendor_id: 4,

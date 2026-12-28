@@ -109,6 +109,7 @@ import { DynamicPricingBreakdown } from './dynamic-pricing-breakdown'
 import { ModelBillingModeBadge } from './model-billing-mode-badge'
 import { ModelDetailsApi } from './model-details-api'
 import { ModelDetailsPerformance } from './model-details-performance'
+import { ModelRemark } from './model-remark'
 
 // ----------------------------------------------------------------------------
 // Local UI helpers
@@ -634,6 +635,7 @@ function ModelHeader(props: { model: PricingModel }) {
           {description}
         </p>
       )}
+      <ModelRemark remark={model.remark} />
     </header>
   )
 }

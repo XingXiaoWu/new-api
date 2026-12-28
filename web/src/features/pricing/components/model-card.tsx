@@ -44,6 +44,7 @@ import { taskPriceLabel, taskUsageUnitLabel } from '../lib/task-price-display'
 import type { PricingModel, PriceType, TokenUnit } from '../types'
 import { ModelBillingModeBadge } from './model-billing-mode-badge'
 import { ModelPerfBadge, type ModelPerfBadgeData } from './model-perf-badge'
+import { ModelRemark } from './model-remark'
 
 export interface ModelCardProps {
   model: PricingModel
@@ -310,6 +311,7 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
           <p className='text-muted-foreground line-clamp-2 text-[13px] leading-5 break-words'>
             {props.model.description || t('No description available.')}
           </p>
+          <ModelRemark remark={props.model.remark} compact />
           {tags.length > 0 && (
             <div
               role='group'

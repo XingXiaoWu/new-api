@@ -36,6 +36,7 @@ type Model struct {
 	Id                 int            `json:"id"`
 	ModelName          string         `json:"model_name" gorm:"size:128;not null;uniqueIndex:uk_model_name_delete_at,priority:1"`
 	Description        string         `json:"description,omitempty" gorm:"type:text"`
+	Remark             *string        `json:"remark,omitempty" gorm:"type:text"`
 	Icon               string         `json:"icon,omitempty" gorm:"type:varchar(128)"`
 	Tags               string         `json:"tags,omitempty" gorm:"type:varchar(255)"`
 	VendorID           int            `json:"vendor_id,omitempty" gorm:"index"`
@@ -264,8 +265,12 @@ func (mi *Model) Update() error {
 			return err
 		}
 		mi.UpdatedTime = common.GetTimestamp()
-		return tx.Model(&Model{}).Where("id = ?", mi.Id).
-			Select("model_name", "description", "icon", "tags", "vendor_id", "endpoints", "status", "sync_official", "name_rule", "updated_time").Updates(mi).Error
+		query := tx.Model(&Model{}).Where("id = ?", mi.Id)
+		// Older clients omit remark; an explicit empty string clears it.
+		if mi.Remark == nil {
+			query = query.Omit("remark")
+		}
+		return query.Select("model_name", "description", "remark", "icon", "tags", "vendor_id", "endpoints", "status", "sync_official", "name_rule", "updated_time").Updates(mi).Error
 	})
 }
 

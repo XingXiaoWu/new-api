@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -76,6 +77,35 @@ func pricingEndpointTypesFromPricing(pricings []Pricing) map[string][]constant.E
 		byModel[pricing.ModelName] = pricing.SupportedEndpointTypes
 	}
 	return byModel
+}
+
+func TestPricingModelRemark(t *testing.T) {
+	resetPricingEndpointTestTables(t)
+	require.NoError(t, DB.AutoMigrate(&Option{}))
+	insertPricingEndpointChannel(t, 101, constant.ChannelTypeOpenAI, dto.ChannelOtherSettings{})
+	insertPricingEndpointAbility(t, 101, "gpt-4o")
+	InitChannelCache()
+
+	remark := "**Note**\n<br>  Markdown"
+	meta := Model{ModelName: "gpt-4o", Status: 1, Remark: &remark}
+	require.NoError(t, meta.Insert())
+	check := func(want string) {
+		t.Helper()
+		RefreshPricing()
+		pricing := GetPricing()
+		require.Len(t, pricing, 1)
+		assert.Equal(t, want, pricing[0].Remark)
+	}
+	check(remark)
+	meta.Description = "Updated description"
+	meta.Remark = nil
+	require.NoError(t, meta.Update())
+	check(remark)
+	for _, value := range []string{"  \n", "New note", ""} {
+		meta.Remark = &value
+		require.NoError(t, meta.Update())
+		check(strings.TrimSpace(value))
+	}
 }
 
 func TestPricingAdvancedCustomUsesConfiguredEndpointTypes(t *testing.T) {

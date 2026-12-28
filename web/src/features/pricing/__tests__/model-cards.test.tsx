@@ -88,6 +88,21 @@ afterEach(() => {
 })
 
 describe('model cards', () => {
+  it('renders formatted remarks safely and hides blank ones', () => {
+    const card = (remark?: string) => (
+      <ModelCard model={pricingModel({ remark })} onClick={vi.fn()} />
+    )
+    const { rerender } = render(card())
+    expect(screen.queryByRole('note')).not.toBeInTheDocument()
+    rerender(card('**Notice**\n<em>Details</em><script>alert(1)</script>'))
+    const note = screen.getByRole('note')
+    expect(note.querySelector('strong')).toHaveTextContent('Notice')
+    expect(note.querySelector('em')).toHaveTextContent('Details')
+    expect(note.querySelector('script')).toBeNull()
+    rerender(card('  \n '))
+    expect(screen.queryByRole('note')).not.toBeInTheDocument()
+  })
+
   it('shows separate generic and image cache prices including a free image cache', () => {
     render(
       <CachedPriceCell

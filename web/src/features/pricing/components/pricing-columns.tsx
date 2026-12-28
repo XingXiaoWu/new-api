@@ -33,6 +33,7 @@ import type { PricingModel } from '../types'
 import { CachedPriceCell } from './cached-price-cell'
 import { ModelBillingModeBadge } from './model-billing-mode-badge'
 import { ModelPriceCell, type ModelPriceCellOptions } from './model-price-cell'
+import { ModelRemark } from './model-remark'
 
 // ----------------------------------------------------------------------------
 // Pricing Table Columns
@@ -59,11 +60,14 @@ export function usePricingColumns(
         const modelIcon = modelIconKey ? getLobeIcon(modelIconKey, 14) : null
 
         return (
-          <div className='flex max-w-full min-w-0 items-center gap-2'>
-            {modelIcon}
-            <span className='truncate font-mono text-sm font-medium'>
-              {model.model_name}
-            </span>
+          <div className='min-w-0'>
+            <div className='flex min-w-0 items-center gap-2'>
+              {modelIcon}
+              <span className='truncate font-mono text-sm font-medium'>
+                {model.model_name}
+              </span>
+            </div>
+            <ModelRemark remark={model.remark} compact />
           </div>
         )
       },

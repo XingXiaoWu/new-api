@@ -361,6 +361,25 @@ export function ModelMutateDrawer(props: {
 
                       <FormField
                         control={form.control}
+                        name='remark'
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>{t('Remark')}</FormLabel>
+                            <FormControl>
+                              <Textarea rows={4} {...field} />
+                            </FormControl>
+                            <FormDescription>
+                              {t(
+                                'Shown in the model square when filled in. Supports Markdown and HTML.'
+                              )}
+                            </FormDescription>
+                            <FormMessage />
+                          </FormItem>
+                        )}
+                      />
+
+                      <FormField
+                        control={form.control}
                         name='icon'
                         render={({ field }) => (
                           <FormItem>
