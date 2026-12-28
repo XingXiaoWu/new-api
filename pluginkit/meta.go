@@ -79,30 +79,31 @@ func (t *LocalizedText) UnmarshalJSON(data []byte) error {
 }
 
 type Meta struct {
-	RequiredCapabilities []string                    `json:"requiredCapabilities,omitempty"`
-	SubmitResponseTypes  []string                    `json:"submitResponseTypes,omitempty"`
-	SortPriority         int                         `json:"sortPriority,omitempty"`
-	Website              string                      `json:"website,omitempty"`
-	APIVersion           int                         `json:"apiVersion"`
-	Key                  string                      `json:"key"`
-	Name                 string                      `json:"name"`
-	NameI18n             LocalizedText               `json:"name_i18n,omitempty"` // the locales of a name given as an object; Name is its en text
-	Icon                 string                      `json:"icon,omitempty"`
-	Description          LocalizedText               `json:"description,omitempty"`
-	Version              string                      `json:"version"`
-	Author               AuthorMeta                  `json:"author"`
-	BaseURL              string                      `json:"baseUrl,omitempty"`
-	ChannelTypes         []int                       `json:"channelTypes,omitempty"`
-	Models               []string                    `json:"models"`
-	FetchMode            string                      `json:"fetchMode"`
-	AllowedHosts         []string                    `json:"allowedHosts"`
-	Upstreams            []string                    `json:"upstreams,omitempty"`
-	Routes               []Route                     `json:"routes"`
-	Protocols            []ProtocolClaim             `json:"protocols"`
-	UsageSchema          map[string]UsageFieldSchema `json:"usageSchema,omitempty"`
-	UsageExamples        []UsageExample              `json:"usageExamples,omitempty"`
-	UsageProfiles        []UsageProfile              `json:"usageProfiles,omitempty"`
-	Auth                 AuthMeta                    `json:"auth"`
+	RequiredCapabilities  []string                    `json:"requiredCapabilities,omitempty"`
+	SubmitResponseTypes   []string                    `json:"submitResponseTypes,omitempty"`
+	SortPriority          int                         `json:"sortPriority,omitempty"`
+	Website               string                      `json:"website,omitempty"`
+	APIVersion            int                         `json:"apiVersion"`
+	Key                   string                      `json:"key"`
+	Name                  string                      `json:"name"`
+	NameI18n              LocalizedText               `json:"name_i18n,omitempty"` // the locales of a name given as an object; Name is its en text
+	Icon                  string                      `json:"icon,omitempty"`
+	Description           LocalizedText               `json:"description,omitempty"`
+	Version               string                      `json:"version"`
+	Author                AuthorMeta                  `json:"author"`
+	BaseURL               string                      `json:"baseUrl,omitempty"`
+	ChannelTypes          []int                       `json:"channelTypes,omitempty"`
+	Models                []string                    `json:"models"`
+	FetchMode             string                      `json:"fetchMode"`
+	AllowedHosts          []string                    `json:"allowedHosts"`
+	ArtifactRedirectHosts []string                    `json:"artifactRedirectHosts,omitempty"`
+	Upstreams             []string                    `json:"upstreams,omitempty"`
+	Routes                []Route                     `json:"routes"`
+	Protocols             []ProtocolClaim             `json:"protocols"`
+	UsageSchema           map[string]UsageFieldSchema `json:"usageSchema,omitempty"`
+	UsageExamples         []UsageExample              `json:"usageExamples,omitempty"`
+	UsageProfiles         []UsageProfile              `json:"usageProfiles,omitempty"`
+	Auth                  AuthMeta                    `json:"auth"`
 	// Relay is the provider part: the Advanced Custom routes a type-61
 	// channel bound to the plugin serves.
 	Relay []dto.AdvancedCustomRoute `json:"relay,omitempty"`
@@ -865,6 +866,7 @@ func cloneMeta(meta Meta) Meta {
 	meta.ChannelTypes = append([]int(nil), meta.ChannelTypes...)
 	meta.Models = append([]string(nil), meta.Models...)
 	meta.AllowedHosts = append([]string(nil), meta.AllowedHosts...)
+	meta.ArtifactRedirectHosts = append([]string(nil), meta.ArtifactRedirectHosts...)
 	meta.Upstreams = slices.Clone(meta.Upstreams)
 	meta.Routes = append([]Route(nil), meta.Routes...)
 	for index := range meta.Routes {
@@ -964,6 +966,7 @@ func (e *UnknownMetaFieldError) Error() string {
 var metaFields = []string{
 	"requiredCapabilities", "submitResponseTypes", "sortPriority", "website", "apiVersion", "key", "name", "icon",
 	"description", "version", "author", "baseUrl", "channelTypes", "models", "fetchMode", "allowedHosts", "upstreams",
+	"artifactRedirectHosts",
 	"routes", "protocols", "usageSchema", "usageExamples", "usageProfiles", "auth", "relay", "configSchema", "optional",
 	"scope", "samples", "channelConfig", "keyHint",
 }
@@ -1078,6 +1081,10 @@ func decodeMeta(value any) (Meta, error) {
 		return Meta{}, err
 	}
 	meta.AllowedHosts, err = strictStringSlice(object, "allowedHosts")
+	if err != nil {
+		return Meta{}, err
+	}
+	meta.ArtifactRedirectHosts, err = strictStringSlice(object, "artifactRedirectHosts")
 	if err != nil {
 		return Meta{}, err
 	}
@@ -1334,17 +1341,19 @@ func normalizeV1Meta(meta *Meta) error {
 		seenFold[folded] = struct{}{}
 		models[model] = struct{}{}
 	}
-	hosts := make(map[string]struct{}, len(meta.AllowedHosts))
-	for index, host := range meta.AllowedHosts {
-		normalized, err := normalizeAllowedHost(host)
-		if err != nil {
-			return err
+	for field, entries := range map[string][]string{"allowedHosts": meta.AllowedHosts, "artifactRedirectHosts": meta.ArtifactRedirectHosts} {
+		hosts := make(map[string]struct{}, len(entries))
+		for index, host := range entries {
+			normalized, err := normalizeAllowedHost(host)
+			if err != nil {
+				return fmt.Errorf("%s", strings.Replace(err.Error(), "allowedHosts", field, 1))
+			}
+			if _, exists := hosts[normalized]; exists {
+				return fmt.Errorf("plugin meta %s must be unique", field)
+			}
+			hosts[normalized] = struct{}{}
+			entries[index] = normalized
 		}
-		if _, exists := hosts[normalized]; exists {
-			return fmt.Errorf("plugin meta allowedHosts must be unique")
-		}
-		hosts[normalized] = struct{}{}
-		meta.AllowedHosts[index] = normalized
 	}
 	routeKeys := make(map[string]struct{}, len(meta.Routes))
 	for index := range meta.Routes {

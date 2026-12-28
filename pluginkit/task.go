@@ -61,6 +61,7 @@ type RequestDescriptor struct {
 	Headers        map[string]string `json:"headers"`
 	Body           any               `json:"body"`
 	Credentialless bool              `json:"credentialless"`
+	Redirect       bool              `json:"redirect,omitempty"`
 	Action         string            `json:"action"`
 	Model          string            `json:"model"`
 	RewriteModel   string            `json:"rewriteModel"`
@@ -88,6 +89,7 @@ type orderedRequestDescriptor struct {
 	Headers        map[string]string `json:"headers"`
 	Body           json.RawMessage   `json:"body"`
 	Credentialless bool              `json:"credentialless"`
+	Redirect       bool              `json:"redirect,omitempty"`
 	Action         string            `json:"action"`
 	Model          string            `json:"model"`
 	RewriteModel   string            `json:"rewriteModel"`
@@ -121,7 +123,7 @@ func (p *LoadedPlugin) CallRequestDescriptor(ctx context.Context, hook string, a
 	}
 	descriptor := RequestDescriptor{
 		FallbackURL: ordered.FallbackURL, UsageData: ordered.UsageData, ResponseType: ordered.ResponseType, URL: ordered.URL, Method: ordered.Method, Headers: ordered.Headers,
-		Credentialless: ordered.Credentialless, Action: ordered.Action, Model: ordered.Model,
+		Credentialless: ordered.Credentialless, Redirect: ordered.Redirect, Action: ordered.Action, Model: ordered.Model,
 		RewriteModel: ordered.RewriteModel, BodyType: ordered.BodyType, Parts: ordered.Parts,
 		ContentPath: ordered.ContentPath, MimeType: ordered.MimeType,
 	}

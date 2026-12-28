@@ -383,8 +383,9 @@ func TaskArtifactContent(c *gin.Context) {
 		return
 	}
 	clientRequest := relaychannel.TaskArtifactClientRequest{
-		Method:  c.Request.Method,
-		Headers: taskArtifactClientHeaders(c.Request.Header),
+		AllowRedirect: middleware.IsTaskArtifactAccess(c),
+		Method:        c.Request.Method,
+		Headers:       taskArtifactClientHeaders(c.Request.Header),
 	}
 	descriptor, err := provider.BuildContentRequest(c.Request.Context(), task, artifactKey, clientRequest)
 	if err != nil || descriptor == nil {
@@ -392,6 +393,14 @@ func TaskArtifactContent(c *gin.Context) {
 			logger.LogWarn(c.Request.Context(), fmt.Sprintf("Failed to resolve plugin %s content for task %s: %v", artifactKey, task.TaskID, err))
 		}
 		writeTaskArtifactError(c, http.StatusInternalServerError, "artifact_plugin_error", "Artifact content plugin failed")
+		return
+	}
+	if descriptor.Redirect {
+		c.Header("Cache-Control", "private, no-store")
+		c.Header("Referrer-Policy", "no-referrer")
+		c.Header("Location", descriptor.URL)
+		c.Status(http.StatusFound)
+		c.Writer.WriteHeaderNow()
 		return
 	}
 	if err := proxyTaskMedia(c, task, descriptor); err != nil {

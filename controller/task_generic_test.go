@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/system_setting"
@@ -350,6 +351,56 @@ func TestLegacyVideoArtifactContentUsesGetResultURL(t *testing.T) {
 	assert.Equal(t, http.StatusPartialContent, recorder.Code)
 	assert.Equal(t, "data", recorder.Body.String())
 	assert.Equal(t, "bytes 0-3/4", recorder.Header().Get("Content-Range"))
+}
+
+func TestTaskArtifactContentRedirect(t *testing.T) {
+	task := setupGenericTaskTest(t)
+	previousCache := common.MemoryCacheEnabled
+	common.MemoryCacheEnabled = false
+	t.Cleanup(func() { common.MemoryCacheEnabled = previousCache })
+	const key = "artifact-redirect-test"
+	source := strings.Replace(lifecyclePluginSource, "lifecycle-only", key, 1)
+	source = strings.Replace(source, "apiVersion: 1", `apiVersion: 1, artifactRedirectHosts: ["cdn.example"]`, 1) + `
+export function listArtifacts() { return [{key:"video",type:"video"}]; }
+export function buildContentRequest(ctx) {
+  if (!ctx.clientRequest.allowRedirect || ctx.clientRequest.headers.Range !== "bytes=0-3") throw new Error("missing download context");
+  return {url:ctx.data.url, credentialless:true, redirect:true, method:ctx.clientRequest.method};
+}`
+	_, err := jsplugin.DefaultRegistry.Register(source, jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { jsplugin.DefaultRegistry.Unregister(key) })
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", task.ChannelId).Update("type", constant.ChannelTypeTaskPlugin).Error)
+	task.Platform = constant.TaskPlatform(key)
+	task.PrivateData.Execution = &model.TaskExecutionSnapshot{TaskPlugin: &model.TaskPluginSnapshot{Key: key, Version: "1.0.0", APIVersion: 1}}
+	const target = "https://cdn.example/video.mp4?sig=mock%2Bvalue%3D&v=2"
+	task.SetData(map[string]any{"url": target})
+	require.NoError(t, model.DB.Save(task).Error)
+	download := func(method string, authorized bool) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Set(middleware.TaskArtifactAccessContextKey, authorized)
+		ctx.Params = gin.Params{{Key: "key", Value: task.TaskID}, {Key: "artifact_key", Value: "video"}}
+		ctx.Request = httptest.NewRequest(method, "/v1/tasks/"+task.TaskID+"/artifacts/video/content", nil)
+		ctx.Request.Header.Set("Range", "bytes=0-3")
+		TaskArtifactContent(ctx)
+		return recorder
+	}
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		result := download(method, true)
+		require.Equal(t, http.StatusFound, result.Code, result.Body.String())
+		assert.Equal(t, target, result.Header().Get("Location"))
+		assert.Equal(t, "private, no-store", result.Header().Get("Cache-Control"))
+		assert.Equal(t, "no-referrer", result.Header().Get("Referrer-Policy"))
+		assert.Empty(t, result.Body.String())
+	}
+	assert.Equal(t, http.StatusNotFound, download(http.MethodGet, false).Code)
+	for _, invalid := range []string{"http://cdn.example/file", "https://cdn.example.other/file", "https://user@cdn.example/file", "https://cdn.example:444/file", target + "#fragment"} {
+		task.SetData(map[string]any{"url": invalid})
+		require.NoError(t, model.DB.Save(task).Error)
+		result := download(http.MethodGet, true)
+		assert.Equal(t, http.StatusNotFound, result.Code)
+		assert.Empty(t, result.Header().Get("Location"))
+	}
 }
 
 func TestDisabledArtifactStorePreservesPluginUpstreamContent(t *testing.T) {

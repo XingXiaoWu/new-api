@@ -104,8 +104,9 @@ type OpenAIVideoConverter interface {
 type TaskArtifact = hosttypes.TaskArtifact
 
 type TaskArtifactClientRequest struct {
-	Method  string            `json:"method"`
-	Headers map[string]string `json:"headers,omitempty"`
+	AllowRedirect bool              `json:"allowRedirect,omitempty"`
+	Method        string            `json:"method"`
+	Headers       map[string]string `json:"headers,omitempty"`
 }
 
 type TaskArtifactProvider interface {
@@ -113,6 +114,7 @@ type TaskArtifactProvider interface {
 }
 
 type TaskContentRequest struct {
+	Redirect       bool
 	URL            string
 	Method         string
 	Headers        map[string]string

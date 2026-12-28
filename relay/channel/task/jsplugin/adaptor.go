@@ -1200,6 +1200,9 @@ func (a *TaskAdaptor) BuildContentRequest(ctx context.Context, task *model.Task,
 	if method != http.MethodGet && method != http.MethodHead && method != http.MethodPost {
 		return nil, fmt.Errorf("plugin returned an unsupported artifact request method")
 	}
+	if descriptor.Redirect && (!clientRequest.AllowRedirect || !descriptor.Credentialless || method != clientRequest.Method || len(descriptor.ContentPath) != 0) {
+		return nil, fmt.Errorf("invalid artifact redirect request")
+	}
 	if descriptor.Credentialless {
 		if method != http.MethodGet && method != http.MethodHead {
 			return nil, fmt.Errorf("credentialless artifact requests must use GET or HEAD")
@@ -1210,6 +1213,12 @@ func (a *TaskAdaptor) BuildContentRequest(ctx context.Context, task *model.Task,
 		parsedURL, parseErr := url.Parse(descriptor.URL)
 		if parseErr != nil || parsedURL.Host == "" || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
 			return nil, fmt.Errorf("credentialless artifact request URL must be absolute HTTP(S)")
+		}
+		if descriptor.Redirect {
+			if parsedURL.Scheme != "https" || parsedURL.User != nil || strings.ContainsAny(descriptor.URL, "#\\ \t\r\n") ||
+				pluginkit.ValidateServiceURL(descriptor.URL, a.plugin.Meta.ArtifactRedirectHosts) != nil {
+				return nil, fmt.Errorf("invalid artifact redirect target")
+			}
 		}
 	} else if err = pluginruntime.ValidateRequestURL(descriptor.URL, a.info.ChannelBaseUrl, a.plugin.Meta.AllowedHosts); err != nil {
 		return nil, err
@@ -1277,6 +1286,7 @@ func (a *TaskAdaptor) BuildContentRequest(ctx context.Context, task *model.Task,
 		Headers:        headers,
 		Body:           body,
 		Credentialless: descriptor.Credentialless,
+		Redirect:       descriptor.Redirect,
 		ContentPath:    descriptor.ContentPath,
 		MimeType:       descriptor.MimeType,
 	}, nil
