@@ -433,10 +433,27 @@ test('defaults to overview and switches tabs with the keyboard', async () => {
   await waitFor(() =>
     expect(screen.getByText('No source available')).toBeVisible()
   )
+  expect(screen.queryByRole('button', { name: 'Copy code' })).toBeNull()
   await user.click(screen.getByRole('tab', { name: 'Version history' }))
   await waitFor(() =>
     expect(screen.getByText('No version history')).toBeVisible()
   )
+})
+
+test('copies the complete plugin source with original whitespace', async () => {
+  const user = userEvent.setup()
+  const source = 'function run() {\n  return "插件"\n}\n'
+  const { queryClient, item, detail } = renderSheet({})
+  act(() => {
+    queryClient.setQueryData(['task-plugin', item.meta.key], {
+      ...detail,
+      source,
+    })
+  })
+  await user.click(screen.getByRole('tab', { name: 'Plugin source' }))
+  await user.click(await screen.findByRole('button', { name: 'Copy code' }))
+  expect(await navigator.clipboard.readText()).toBe(source)
+  expect(await screen.findByRole('button', { name: 'Copied' })).toBeVisible()
 })
 
 test('copies model names with newlines and copies original URL, key and endpoint path', async () => {

@@ -306,10 +306,21 @@ function PluginDetailContent(props: { plugin: TaskPluginListItem }) {
         <TabsContent value='source' className={panelClassName}>
           {detailState ??
             (detail?.source ? (
-              <JavaScriptViewer
-                value={detail.source}
-                className='bg-muted/20 h-full min-h-48 overflow-hidden rounded-lg border'
-              />
+              <div className='flex h-full min-h-48 flex-col gap-2'>
+                <CopyButton
+                  value={detail.source}
+                  variant='outline'
+                  size='sm'
+                  className='self-end'
+                  aria-label={t('Copy code')}
+                >
+                  {t('Copy code')}
+                </CopyButton>
+                <JavaScriptViewer
+                  value={detail.source}
+                  className='bg-muted/20 min-h-0 flex-1 overflow-hidden rounded-lg border'
+                />
+              </div>
             ) : (
               <EmptyState title={t('No source available')} />
             ))}
