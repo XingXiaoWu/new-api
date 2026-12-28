@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"net/textproto"
 	"strings"
+	"sync"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -2317,8 +2318,13 @@ func TestTaskSubmitStreamRelaysToNativeClients(t *testing.T) {
 			if tc.breaks {
 				body = io.MultiReader(body, iotest.ErrReader(io.ErrUnexpectedEOF))
 			}
+			logs := captureSubmitLog(t)
 			adaptor, info, recorder, parsed, taskErr := nativeSubmit(t, body)
 			require.Nil(t, taskErr)
+			if tc.wantTask == info.PublicTaskID {
+				assert.Contains(t, logs(), "phase=parse_response")
+				assert.NotContains(t, logs(), "task_id_present=true")
+			}
 			assert.Equal(t, "text/event-stream", recorder.Header().Get("Content-Type"))
 			assert.Equal(t, tc.body, recorder.Body.String(), "the client receives the events as the vendor framed them")
 			require.NotNil(t, parsed.Immediate)
@@ -3030,6 +3036,80 @@ export function buildContentRequest(ctx) {
 	}
 }
 
+type submitLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *submitLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func captureSubmitLog(t *testing.T) func() string {
+	t.Helper()
+	var buf submitLogBuffer
+	common.LogWriterMu.Lock()
+	previous := gin.DefaultWriter
+	gin.DefaultWriter = &buf
+	common.LogWriterMu.Unlock()
+	t.Cleanup(func() {
+		common.LogWriterMu.Lock()
+		gin.DefaultWriter = previous
+		common.LogWriterMu.Unlock()
+	})
+	return func() string {
+		buf.mu.Lock()
+		defer buf.mu.Unlock()
+		return buf.buf.String()
+	}
+}
+
+func TestTaskSubmitCanceledWhileWaitingForHeaders(t *testing.T) {
+	service.InitHttpClient()
+	plugin, err := pluginruntime.NewRegistry().Register(mockPlugin, pluginruntime.Options{})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	received := make(chan string, 1)
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		received <- string(data)
+		cancel()
+		<-release
+	}))
+	defer server.Close()
+	defer close(release)
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: server.URL}, TaskRelayInfo: &relaycommon.TaskRelayInfo{PublicTaskID: "task_public"}, OriginModelName: "mock-v1"}
+	a := New(plugin)
+	a.Init(info)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	original := httptest.NewRequest(http.MethodPost, "/v1/videos", nil).WithContext(ctx)
+	c.Request = original
+	c.Set(common.RequestIdKey, "cancel-test")
+	c.Set("task_request", relaycommon.TaskSubmitReq{Prompt: "sensitive-prompt"})
+	require.Nil(t, a.ValidateRequestAndSetAction(c, info))
+	body, err := a.BuildRequestBody(c, info)
+	require.NoError(t, err)
+	logs := captureSubmitLog(t)
+	resp, err := a.DoRequest(c, info, body)
+	require.Error(t, err)
+	assert.Nil(t, resp)
+	assert.Same(t, original, c.Request)
+	require.Len(t, received, 1)
+	assert.JSONEq(t, `{"prompt":"sensitive-prompt"}`, <-received)
+	output := logs()
+	assert.Contains(t, output, "| cancel-test | task_plugin subsystem=submit stage=submit ")
+	assert.Contains(t, output, "event=request_written")
+	assert.Contains(t, output, "reason=canceled")
+	assert.NotContains(t, output, "event=response_headers")
+	assert.NotContains(t, output, "sensitive-prompt")
+	assert.NotContains(t, output, server.URL)
+}
+
 func TestXiaolongbaoMultipartLifecycle(t *testing.T) {
 	service.InitHttpClient()
 	const id = "07808a0f-c8ad-4e2e-8423-d7add3a9db2f"
@@ -3148,11 +3228,22 @@ func TestXiaolongbaoMultipartLifecycle(t *testing.T) {
 				assert.EqualValues(t, 7, facts["reference_seconds"])
 			}
 			assert.Zero(t, uploaded)
+			c.Set(common.RequestIdKey, "upload-test")
+			logs := captureSubmitLog(t)
 			prepared, prepErr := a.PrepareTaskAssets(c, info)
+			output := logs()
+			assert.Contains(t, output, "| upload-test | task_plugin subsystem=submit stage=asset_upload ")
+			assert.Contains(t, output, "asset_index=2 asset_count=2")
+			for _, private := range []string{"secret", "hello", "ref-1", "z_first", server.URL, files[0]} {
+				assert.NotContains(t, output, private)
+			}
 			assert.Equal(t, 2, uploaded)
 			if tc.fail {
 				require.NotNil(t, prepErr)
 				assert.True(t, prepErr.NoRetry)
+				assert.Contains(t, output, "status=400")
+				assert.Contains(t, output, "reason=invalid_upload_response")
+				assert.NotContains(t, output, "stage=submit ")
 				assert.Zero(t, submitted)
 				return
 			}
@@ -3169,6 +3260,12 @@ func TestXiaolongbaoMultipartLifecycle(t *testing.T) {
 			parsed, taskErr := a.ParseResponse(c, resp, info)
 			require.Nil(t, taskErr)
 			require.Equal(t, "up", parsed.UpstreamTaskID)
+			output = logs()
+			assert.Contains(t, output, "stage=submit ")
+			assert.Contains(t, output, "status=200")
+			assert.Contains(t, output, "task_id_present=true")
+			assert.NotContains(t, output, "preparing_submission")
+			assert.NotContains(t, output, "hello")
 			task := &model.Task{Platform: "xiaolongbao", Action: info.Action, PrivateData: model.TaskPrivateData{UpstreamTaskID: parsed.UpstreamTaskID, PluginState: parsed.PluginState}}
 			query, err := a.FetchTask(server.URL, "secret", task, "")
 			require.NoError(t, err)

@@ -418,7 +418,9 @@ func inlineJSONFilePlaceholders(c *gin.Context, body any) (any, error) {
 }
 
 func (a *TaskAdaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, body io.Reader) (*http.Response, error) {
+	exchange := a.startStage(c, info, "submit", "")
 	if !a.assetExpiry.IsZero() && !time.Now().Before(a.assetExpiry) {
+		exchange.log("failed", " reason=asset_expired")
 		return nil, errors.New("asset expired before submission")
 	}
 	wasStream := info.IsStream
@@ -429,6 +431,7 @@ func (a *TaskAdaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, bod
 		if body != nil {
 			var err error
 			if raw, err = io.ReadAll(body); err != nil {
+				exchange.log("failed", " reason="+submitReason(c.Request.Context(), err, "read_request_body"))
 				return nil, err
 			}
 			body = bytes.NewReader(raw)
@@ -465,7 +468,11 @@ func (a *TaskAdaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, bod
 		c.Request.Method = strings.ToUpper(a.submit.Method)
 		defer func() { c.Request.Method = originalMethod }()
 	}
+	original := c.Request
+	c.Request = exchange.trace(original)
+	defer func() { c.Request = original }()
 	resp, err := channel.DoTaskApiRequest(a, c, info, body)
+	exchange.result(original.Context(), resp, err)
 	if release != nil {
 		if err != nil || resp == nil {
 			release()
@@ -506,7 +513,8 @@ func submitReplyLimit(c *gin.Context) int64 {
 }
 
 func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (submitted *channel.TaskSubmitResponse, taskErr *dto.TaskError) {
-	started := time.Now()
+	stage := a.startStage(c, info, "submit_response", fmt.Sprintf(" status=%d", resp.StatusCode))
+	started := stage.started
 	var responseBody any
 	var err error
 	streaming := a.submit != nil && a.submit.ResponseType == "sse"
@@ -514,7 +522,15 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 	eventStream := mediaType == "text/event-stream"
 	acceptedStream := streaming || eventStream
 	relayed := false
+	failurePhase := "read_response"
 	defer func() {
+		// Observe the actual parser outcome before a relayed stream fallback
+		// replaces a failed result with a local placeholder ID.
+		if taskErr != nil {
+			stage.log("failed", " reason="+submitReason(c.Request.Context(), err, "invalid_response")+" phase="+failurePhase)
+		} else if submitted != nil {
+			stage.log("parsed", fmt.Sprintf(" task_id_present=%t immediate=%t", submitted.UpstreamTaskID != "", submitted.Immediate != nil))
+		}
 		switch {
 		case taskErr == nil:
 		case relayed:
@@ -567,6 +583,8 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 	}
 	headers := make(map[string][]string, len(resp.Header))
 	maps.Copy(headers, resp.Header)
+	failurePhase = "parse_response"
+	stage.log("body_read", "")
 	parsed, err := a.plugin.CallParseSubmitResponse(c.Request.Context(), a.submitContext(c, info), pluginkit.SubmitResponse{StatusCode: resp.StatusCode, Headers: headers, Body: responseBody})
 	if errors.Is(err, pluginkit.ErrSubmitClientResponse) {
 		return nil, service.TaskErrorWrapperLocal(err, "plugin_submit_response_invalid", http.StatusBadGateway)

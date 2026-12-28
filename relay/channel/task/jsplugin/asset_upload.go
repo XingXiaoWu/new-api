@@ -162,13 +162,23 @@ func videoDuration(ctx context.Context, file *multipart.FileHeader, media string
 
 // PrepareTaskAssets is called only on the reserved submit attempt, not by
 // decoders, usage hooks or polling. The JS runtime never receives file bytes.
-func (a *TaskAdaptor) PrepareTaskAssets(c *gin.Context, info *relaycommon.RelayInfo) (bool, *dto.TaskError) {
+func (a *TaskAdaptor) PrepareTaskAssets(c *gin.Context, info *relaycommon.RelayInfo) (prepared bool, taskErr *dto.TaskError) {
 	if !a.plugin.Meta.BinaryUploads() || len(a.files) == 0 {
 		return false, nil
 	}
 	if !a.assetExpiry.IsZero() {
 		return true, nil
 	}
+	count := len(a.files)
+	preparation := a.startStage(c, info, "assets", fmt.Sprintf(" asset_count=%d", count))
+	phase := "validation"
+	defer func() {
+		if taskErr != nil {
+			preparation.log("failed", " phase="+phase)
+		} else if prepared {
+			preparation.log("complete", "")
+		}
+	}()
 	if info.ChannelType != constant.ChannelTypeTaskPlugin || strings.TrimSpace(info.ApiKey) == "" || a.credential != nil ||
 		a.submit == nil || a.submit.Method != http.MethodPost || c.Request.Method != http.MethodPost {
 		return false, uploadFailure(400, "invalid asset channel")
@@ -197,7 +207,6 @@ func (a *TaskAdaptor) PrepareTaskAssets(c *gin.Context, info *relaycommon.RelayI
 		return false, uploadFailure(400, "invalid multipart request")
 	}
 	defer form.RemoveAll()
-	count := len(a.files)
 	assets := make([]uploadAsset, count)
 	indices := map[string]int{}
 	for i, metadata := range a.files {
@@ -274,6 +283,7 @@ func (a *TaskAdaptor) PrepareTaskAssets(c *gin.Context, info *relaycommon.RelayI
 	auth := submit.Header.Get("Authorization")
 	ids := make([]string, 0, count)
 	var earliest time.Time
+	phase = "upload"
 	for i, asset := range assets {
 		file, err := asset.file.Open()
 		if err != nil {
@@ -286,11 +296,17 @@ func (a *TaskAdaptor) PrepareTaskAssets(c *gin.Context, info *relaycommon.RelayI
 		}
 		req.ContentLength = asset.file.Size
 		req.Header.Set("Content-Type", "application/octet-stream")
-		id, expiry, err := a.uploadReference(ctx, &client, req, auth)
+		exchange := a.startStage(c, info, "asset_upload",
+			fmt.Sprintf(" asset_index=%d asset_count=%d bytes=%d", i+1, count, asset.file.Size))
+		id, expiry, err := a.uploadReference(&client, req, auth, exchange)
 		if err != nil || id == "" || strings.TrimSpace(id) != id {
+			if err == nil {
+				exchange.log("failed", " reason=missing_id")
+			}
 			return false, uploadFailure(502, "asset %d upload failed or missing ID", i+1)
 		}
 		if !expiry.After(time.Now()) {
+			exchange.log("failed", " reason=invalid_expiry")
 			return false, uploadFailure(502, "asset %d expired or missing expiry", i+1)
 		}
 		ids = append(ids, id)
@@ -298,10 +314,13 @@ func (a *TaskAdaptor) PrepareTaskAssets(c *gin.Context, info *relaycommon.RelayI
 			earliest = expiry
 		}
 		if !earliest.After(time.Now()) {
+			exchange.log("failed", " reason=asset_expired")
 			return false, uploadFailure(502, "asset expired during upload")
 		}
+		exchange.log("complete", " asset_id_present=true")
 	}
 	// Do not write uploaded IDs back into the decoded client request or usage facts.
+	phase = "encode"
 	payload := maps.Clone(body)
 	payload[plan.IDField] = ids
 	encoded, err := common.Marshal(payload)
@@ -313,10 +332,12 @@ func (a *TaskAdaptor) PrepareTaskAssets(c *gin.Context, info *relaycommon.RelayI
 	return true, nil
 }
 
-func (a *TaskAdaptor) uploadReference(ctx context.Context, client *http.Client, req *http.Request, auth string) (string, time.Time, error) {
+func (a *TaskAdaptor) uploadReference(client *http.Client, req *http.Request, auth string, exchange submitStage) (string, time.Time, error) {
 	req.Header.Set("Authorization", auth)
 	req.Header.Set("Accept", "application/json")
-	resp, err := client.Do(req)
+	ctx := req.Context()
+	resp, err := client.Do(exchange.trace(req))
+	exchange.result(ctx, resp, err)
 	if err != nil {
 		return "", time.Time{}, err
 	}
@@ -325,6 +346,7 @@ func (a *TaskAdaptor) uploadReference(ctx context.Context, client *http.Client, 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	var body any
 	if resp.StatusCode/100 != 2 || err != nil || len(data) > limit || common.Unmarshal(data, &body) != nil {
+		exchange.log("failed", " reason="+submitReason(ctx, err, "invalid_upload_response"))
 		return "", time.Time{}, errors.New("invalid upload response")
 	}
 	var result struct {
@@ -332,5 +354,8 @@ func (a *TaskAdaptor) uploadReference(ctx context.Context, client *http.Client, 
 		ExpiresAt int64  `json:"expiresAt"`
 	}
 	err = a.plugin.Engine.CallInto(ctx, &result, "parseAssetUpload", map[string]any{"status": resp.StatusCode, "body": body})
+	if err != nil {
+		exchange.log("failed", " reason="+submitReason(ctx, err, "parse_upload"))
+	}
 	return result.ID, time.UnixMilli(result.ExpiresAt), err
 }
