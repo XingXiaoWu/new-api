@@ -268,6 +268,20 @@ export function pricingFromDraft(data: ModelRatioData): PricingValues {
   return values
 }
 
+// A plugin override is scoped to a single provider, even on models shared
+// by several providers. Do not replace the target's whole pricing record.
+export function copyPluginPricing(
+  options: PricingOptions,
+  pluginKey: string,
+  expression: string,
+  targets: string[]
+): PricingOptions {
+  const key = 'billing_setting.plugin_billing_expr'
+  const expressions = JSON.parse(options[key] ?? '{}') as Record<string, string>
+  for (const name of targets) expressions[`${pluginKey}::${name}`] = expression
+  return { ...options, [key]: JSON.stringify(expressions) }
+}
+
 export function applyPricingDraft(
   options: PricingOptions,
   data: ModelRatioData,

@@ -124,6 +124,8 @@ type ModelPricingSheetProps = {
   isSaving?: boolean
   usageSchema?: BillingUsageSchema
   pluginVariants?: ModelPricingPluginVariant[]
+  providerTab?: string
+  onProviderTabChange?: (key: string) => void
   onDirtyChange?: (dirty: boolean) => void
   scrollHeader?: ReactNode
 }
@@ -154,6 +156,8 @@ export const ModelPricingSheet = forwardRef<
     isSaving,
     usageSchema,
     pluginVariants,
+    providerTab,
+    onProviderTabChange,
     onDirtyChange,
     scrollHeader,
   },
@@ -178,6 +182,8 @@ export const ModelPricingSheet = forwardRef<
           editData={editData}
           usageSchema={usageSchema}
           pluginVariants={pluginVariants}
+          providerTab={providerTab}
+          onProviderTabChange={onProviderTabChange}
           onDirtyChange={onDirtyChange}
           scrollHeader={scrollHeader}
           onSave={onSave}
@@ -200,6 +206,8 @@ export const ModelPricingEditorPanel = forwardRef<
     isSaving,
     usageSchema,
     pluginVariants,
+    providerTab,
+    onProviderTabChange,
     onDirtyChange,
     embedded = false,
     scrollHeader,
@@ -949,6 +957,8 @@ export const ModelPricingEditorPanel = forwardRef<
                 <TaskPluginPricingEditor
                   key={`${editorReloadToken}:${watchedValues.name}`}
                   variants={pluginVariants ?? []}
+                  providerTab={providerTab}
+                  onProviderTabChange={onProviderTabChange}
                   expressions={pluginExpressions}
                   onChange={setPluginExpressions}
                   modelExpression={combineBillingExpr(

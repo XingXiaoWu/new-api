@@ -50,12 +50,18 @@ import { Button } from '@/components/ui/button'
 import { useModelPricing } from '@/features/model-pricing/api'
 import {
   applyPricingDraft,
+  copyPluginPricing,
+  type PricingOptions,
   PRICING_KEYS,
   pricingOptions,
   pricingRows,
 } from '@/features/model-pricing/pricing'
 import { usePricingData } from '@/features/pricing/hooks/use-pricing-data'
-import { splitPluginBillingExprKey } from '@/features/pricing/lib/plugin-pricing'
+import { combineBillingExpr } from '@/features/pricing/lib/billing-expr'
+import {
+  splitPluginBillingExprKey,
+  taskExpressionCompatible,
+} from '@/features/pricing/lib/plugin-pricing'
 import { useMediaQuery } from '@/hooks'
 
 import { safeJsonParse } from '../utils/json-parser'
@@ -167,9 +173,21 @@ const ModelRatioVisualEditorComponent = forwardRef<
   const [editorOpen, setEditorOpen] = useState(false)
   const [editData, setEditData] = useState<ModelRatioData | null>(null)
   const [panelDirty, setPanelDirty] = useState(false)
-  const pricingConfig = useModelPricing(
-    editData?.name ? [editData.name] : [],
-    Boolean(editData?.name)
+  const [providerTab, setProviderTab] = useState('__model__')
+  // Share the settings card's snapshot: each target has its own bindings and usage schema.
+  const pricingConfig = useModelPricing()
+  const entries = useMemo(
+    () =>
+      new Map(
+        pricingConfig.data?.entries.map((entry) => [entry.model_name, entry])
+      ),
+    [pricingConfig.data]
+  )
+  const sourceEntry = editData ? entries.get(editData.name) : undefined
+  const copyingPlugin =
+    providerTab !== '__model__' && providerTab !== '__ordinary__'
+  const sourcePlugin = sourceEntry?.plugin_variants?.find(
+    (variant) => variant.plugin_key === providerTab
   )
   const pricingIssuesQuery = useModelPricingIssues()
   const [sorting, setSorting] = useState<SortingState>([])
@@ -417,6 +435,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
       } else if (editableModel.price && editableModel.price !== '') {
         editBillingMode = 'per-request'
       }
+      setProviderTab('__model__')
       setEditData({
         name: editableModel.name,
         price: editableModel.price,
@@ -451,6 +470,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
   }, [editorShown, panelDirty, onEditorDirtyChange])
 
   const handleAdd = useCallback(() => {
+    setProviderTab('__model__')
     setEditData(null)
     setEditorOpen(true)
     if (isMobile) setSheetOpen(true)
@@ -668,49 +688,102 @@ const ModelRatioVisualEditorComponent = forwardRef<
   })
 
   const persistPricingData = useCallback(
-    (data: ModelRatioData, targetNames: string[] = [data.name]) => {
-      const updated = applyPricingDraft(draftOptions, data, targetNames)
+    (updated: PricingOptions) => {
       for (const [key, value] of Object.entries(updated)) onChange(key, value)
     },
-    [draftOptions, onChange]
+    [onChange]
   )
 
-  const handleBatchCopy = useCallback(async () => {
+  const handleBatchCopy = async () => {
     if (!editData) {
       toast.error(t('Open a source model first'))
       return
     }
-
-    let sourceData = editData
-    if (editorOpen && editorPanelRef.current) {
-      const committed = await editorPanelRef.current.commitDraft()
-      if (!committed) return
-      sourceData = committed
-      setEditData(committed)
-    }
-
-    const targetNames = table
+    const targets = table
       .getFilteredSelectedRowModel()
       .rows.map((row) => row.original.name)
-
-    if (targetNames.length === 0) {
+      .filter((name) => name !== editData.name)
+    if (!targets.length) {
       toast.error(t('Select at least one target model'))
       return
     }
 
-    // Persist to the source model too, so targets never carry pricing the
-    // source itself would lose if the editor draft were abandoned.
-    persistPricingData(sourceData, [
-      ...new Set([sourceData.name, ...targetNames]),
-    ])
+    const source =
+      editorOpen && editorPanelRef.current
+        ? await editorPanelRef.current.commitDraft()
+        : editData
+    if (!source) return
+
+    let count = targets.length
+    if (copyingPlugin) {
+      if (!sourcePlugin || sourcePlugin.stale) {
+        toast.error(t('This provider is unavailable for this model.'))
+        return
+      }
+      const override = source.pluginBillingExpr?.[providerTab]
+      const expression =
+        override ??
+        (source.billingMode === 'tiered_expr'
+          ? combineBillingExpr(
+              source.billingExpr ?? '',
+              source.requestRuleExpr ?? ''
+            )
+          : '')
+      if (
+        !expression ||
+        taskExpressionCompatible(
+          expression,
+          sourcePlugin.usage_schema,
+          override === undefined && sourcePlugin.relay
+        ) === false
+      ) {
+        toast.error(t('Not configured for this provider'))
+        return
+      }
+      const skipped: string[] = []
+      const eligible = targets.filter((name) => {
+        const variant = entries
+          .get(name)
+          ?.plugin_variants?.find((item) => item.plugin_key === providerTab)
+        if (
+          !variant ||
+          variant.stale ||
+          taskExpressionCompatible(expression, variant.usage_schema) === false
+        ) {
+          skipped.push(name)
+          return false
+        }
+        return true
+      })
+      if (skipped.length) {
+        toast.warning(t('Skipped ({{total}})', { total: skipped.length }), {
+          description: skipped.join(', '),
+        })
+      }
+      if (!eligible.length) return
+      count = eligible.length
+      persistPricingData(
+        copyPluginPricing(
+          applyPricingDraft(draftOptions, source),
+          providerTab,
+          expression,
+          eligible
+        )
+      )
+    } else {
+      persistPricingData(
+        applyPricingDraft(draftOptions, source, [source.name, ...targets])
+      )
+    }
+    setEditData(source)
     table.resetRowSelection()
     toast.success(
       t('Applied {{name}} pricing to {{count}} models', {
-        name: sourceData.name,
-        count: targetNames.length,
+        name: sourcePlugin?.plugin_name ?? source.name,
+        count,
       })
     )
-  }, [editData, editorOpen, persistPricingData, t, table])
+  }
 
   useImperativeHandle(
     ref,
@@ -719,13 +792,13 @@ const ModelRatioVisualEditorComponent = forwardRef<
         if (!editorOpen || !editorPanelRef.current) return true
         const data = await editorPanelRef.current.commitDraft()
         if (!data) return false
-        persistPricingData(data)
+        persistPricingData(applyPricingDraft(draftOptions, data))
         setEditData(data)
         return true
       },
       closeEditor,
     }),
-    [editorOpen, persistPricingData, closeEditor]
+    [editorOpen, persistPricingData, closeEditor, draftOptions]
   )
 
   const hasRows = table.getRowModel().rows.length > 0
@@ -911,16 +984,10 @@ const ModelRatioVisualEditorComponent = forwardRef<
               editData={editData}
               scrollHeader={scrollHeader}
               onDirtyChange={setPanelDirty}
-              pluginVariants={
-                pricingConfig.data?.entries.find(
-                  (entry) => entry.model_name === editData?.name
-                )?.plugin_variants
-              }
-              usageSchema={
-                pricingConfig.data?.entries.find(
-                  (entry) => entry.model_name === editData?.name
-                )?.usage_schema
-              }
+              pluginVariants={sourceEntry?.plugin_variants}
+              usageSchema={sourceEntry?.usage_schema}
+              providerTab={providerTab}
+              onProviderTabChange={setProviderTab}
               onSave={onSave}
               isSaving={isSaving}
               className='h-full min-h-0'
@@ -947,10 +1014,19 @@ const ModelRatioVisualEditorComponent = forwardRef<
       </div>
 
       <DataTableBulkActions table={table} entityName={t('model')}>
-        <Button size='sm' disabled={!editData} onClick={handleBatchCopy}>
+        <Button
+          size='sm'
+          disabled={
+            !editData ||
+            (copyingPlugin && (!sourcePlugin || sourcePlugin.stale))
+          }
+          onClick={handleBatchCopy}
+        >
           <Copy data-icon='inline-start' />
           {editData
-            ? t('Copy {{name}} pricing', { name: editData.name })
+            ? t('Copy {{name}} pricing', {
+                name: sourcePlugin?.plugin_name ?? editData.name,
+              })
             : t('Open a source model first')}
         </Button>
       </DataTableBulkActions>
@@ -963,16 +1039,10 @@ const ModelRatioVisualEditorComponent = forwardRef<
           editData={editData}
           scrollHeader={scrollHeader}
           onDirtyChange={setPanelDirty}
-          pluginVariants={
-            pricingConfig.data?.entries.find(
-              (entry) => entry.model_name === editData?.name
-            )?.plugin_variants
-          }
-          usageSchema={
-            pricingConfig.data?.entries.find(
-              (entry) => entry.model_name === editData?.name
-            )?.usage_schema
-          }
+          pluginVariants={sourceEntry?.plugin_variants}
+          usageSchema={sourceEntry?.usage_schema}
+          providerTab={providerTab}
+          onProviderTabChange={setProviderTab}
           onSave={onSave}
           isSaving={isSaving}
         />

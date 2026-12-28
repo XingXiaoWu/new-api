@@ -27,6 +27,7 @@ import {
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, it, vi } from 'vitest'
 
+import type { ModelPricingEntry } from '@/features/model-pricing/api'
 import { api } from '@/lib/api'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
@@ -48,6 +49,7 @@ afterEach(() => {
 })
 
 type EditorFixture = {
+  entries?: ModelPricingEntry[]
   issues?: ModelPricingIssue[]
   taskModels?: string[]
   billingMode?: string
@@ -73,7 +75,11 @@ async function renderEditor(fixture: EditorFixture = {}) {
       return {
         data: {
           success: true,
-          data: { entries: [], options: {}, empty_version: '' },
+          data: {
+            entries: fixture.entries ?? [],
+            options: {},
+            empty_version: '',
+          },
         },
       }
     }
@@ -98,6 +104,7 @@ async function renderEditor(fixture: EditorFixture = {}) {
     defaultOptions: { queries: { retry: false } },
   })
   client = queryClient
+  const onChange = vi.fn()
   const view = render(
     <QueryClientProvider client={client}>
       <ModelRatioVisualEditor
@@ -125,7 +132,7 @@ async function renderEditor(fixture: EditorFixture = {}) {
         pluginBillingExpr={pluginBillingExpr}
         filterMode={fixture.filterMode}
         candidateModelNames={fixture.candidateModelNames}
-        onChange={vi.fn()}
+        onChange={onChange}
         onSave={vi.fn()}
         isSaving={false}
       />
@@ -134,7 +141,7 @@ async function renderEditor(fixture: EditorFixture = {}) {
   // The real page has pricing metadata loaded long before the user drags over
   // a model name, so settle the pricing query before interacting.
   await waitFor(() => expect(queryClient.isFetching()).toBe(0))
-  return { ...view, queryClient }
+  return { ...view, queryClient, onChange }
 }
 
 // A drag-select ends with mousedown/mouseup inside the row and the browser
@@ -438,4 +445,77 @@ it('filters the table down to the models whose price needs attention', async () 
     screen.queryByRole('row', { name: /claude-sonnet/ })
   ).not.toBeInTheDocument()
   expect(within(filter).getByText('Price needs attention')).toBeInTheDocument()
+})
+
+it('copies the active plugin price only to compatible models of that plugin', async () => {
+  const expr = 'tier("base", u("seconds") * 0.2)'
+  const names = [
+    'gpt-4.1-mini',
+    'claude-sonnet',
+    'fresh',
+    'images',
+    'stale',
+    'unbound',
+  ]
+  const { onChange } = await renderEditor({
+    issues: [],
+    taskModels: names,
+    pluginBillingExpr: JSON.stringify({
+      'alpha::gpt-4.1-mini': 'tier("base", u("seconds") * 0.1)',
+      'alpha::claude-sonnet': '1',
+      'beta::fresh': '4',
+      'alpha::images': '5',
+      'beta::unbound': '6',
+      'beta::claude-sonnet': '2',
+      'alpha::stale': '3',
+    }),
+    entries: names.map((name): ModelPricingEntry => ({
+      model_name: name,
+      version: '',
+      configured: {},
+      effective: {},
+      plugin_variants:
+        name === 'unbound'
+          ? []
+          : [
+              {
+                plugin_key: 'alpha',
+                plugin_name: 'Alpha',
+                usage_schema:
+                  name === 'images'
+                    ? {}
+                    : { seconds: { type: 'number', unit: 'second' } },
+                compatible: true,
+                configured: '',
+                effective: '',
+                stale: name === 'stale',
+              },
+            ],
+    })),
+  })
+  fireEvent.click(screen.getByText('gpt-4.1-mini'))
+  fireEvent.click(await screen.findByRole('tab', { name: 'Alpha' }))
+  const user = userEvent.setup()
+  const price = screen.getByRole('textbox', { name: 'seconds' })
+  await user.clear(price)
+  await user.type(price, '0.2')
+  for (const name of names.slice(1)) {
+    const row = screen.getByText(name).closest('tr')
+    if (!row) throw new Error(name)
+    fireEvent.click(within(row).getByRole('checkbox'))
+  }
+  fireEvent.click(screen.getByRole('button', { name: 'Copy Alpha pricing' }))
+  await waitFor(() => expect(onChange).toHaveBeenCalled())
+  const updated = Object.fromEntries(onChange.mock.calls)
+  expect(JSON.parse(updated['billing_setting.plugin_billing_expr'])).toEqual({
+    'alpha::gpt-4.1-mini': expr,
+    'alpha::claude-sonnet': expr,
+    'beta::claude-sonnet': '2',
+    'beta::fresh': '4',
+    'alpha::images': '5',
+    'beta::unbound': '6',
+    'alpha::fresh': expr,
+    'alpha::stale': '3',
+  })
+  expect(JSON.parse(updated.ModelRatio)['claude-sonnet']).toBe(1.5)
 })

@@ -18,7 +18,6 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import {
   useId,
-  useState,
   type Dispatch,
   type ReactNode,
   type SetStateAction,
@@ -40,12 +39,15 @@ import {
   generateTaskExprFromConfig,
 } from '@/features/pricing/lib/task-expr'
 import { PluginIcon } from '@/features/task-plugins/components/plugin-icon'
+import { useControllableState } from '@/lib/use-controllable-state'
 
 import { SettingsSwitchField } from '../components/settings-form-layout'
 import { TaskUsagePricingEditor } from './task-usage-pricing-editor'
 
 type TaskPluginPricingEditorProps = {
   variants: ModelPricingPluginVariant[]
+  providerTab?: string
+  onProviderTabChange?: (key: string) => void
   expressions: Record<string, string>
   onChange: Dispatch<SetStateAction<Record<string, string>>>
   modelExpression: string
@@ -62,7 +64,11 @@ type TaskPluginPricingEditorProps = {
 export function TaskPluginPricingEditor(props: TaskPluginPricingEditorProps) {
   const { t } = useTranslation()
   const id = useId()
-  const [selected, setSelected] = useState('__model__')
+  const [selected, setSelected] = useControllableState({
+    prop: props.providerTab,
+    defaultProp: '__model__',
+    onChange: props.onProviderTabChange,
+  })
   const usesExpression = props.modelBillingMode !== 'ratio'
   const incompatible = props.variants.filter((variant) => {
     if (
@@ -160,7 +166,10 @@ export function TaskPluginPricingEditor(props: TaskPluginPricingEditorProps) {
           <Button
             type='button'
             variant='outline'
-            onClick={props.onConfigureOrdinaryPricing}
+            onClick={() => {
+              setSelected('__model__')
+              props.onConfigureOrdinaryPricing?.()
+            }}
           >
             {t('Configure ordinary pricing')}
           </Button>

@@ -22,6 +22,7 @@ import { buildPricingChanges, type ModelPricingConfig } from '../api'
 import {
   applyPriceSyncSelections,
   applyPricingDraft,
+  copyPluginPricing,
   pricingFromDraft,
   pricingOptions,
   pricingRow,
@@ -249,4 +250,41 @@ it('commits source provider edits while preserving target providers during batch
     'alpha::source': '3',
     'beta::target': '2',
   })
+})
+
+it('saves a copied plugin expression without replacing other prices or versions', () => {
+  const key = 'billing_setting.plugin_billing_expr'
+  const before = pricingOptions({
+    ModelPrice: '{"shared::model":0.5}',
+    [key]: JSON.stringify({ 'beta::shared::model': '2' }),
+  })
+  const snapshot: ModelPricingConfig = {
+    options: before,
+    empty_version: 'empty',
+    entries: [
+      {
+        model_name: 'shared::model',
+        version: 'v1',
+        configured: { ModelPrice: 0.5, [key]: { beta: '2' } },
+        effective: {},
+      },
+    ],
+  }
+  const expr = 'u("seconds") * 0.25'
+  const after = copyPluginPricing(before, 'alpha', expr, [
+    'shared::model',
+    'new',
+  ])
+  expect(buildPricingChanges(snapshot, before, after)).toEqual([
+    {
+      model_name: 'shared::model',
+      expected_version: 'v1',
+      pricing: { ModelPrice: 0.5, [key]: { beta: '2', alpha: expr } },
+    },
+    {
+      model_name: 'new',
+      expected_version: 'empty',
+      pricing: { [key]: { alpha: expr } },
+    },
+  ])
 })
