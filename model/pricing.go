@@ -421,19 +421,19 @@ func updatePricing() {
 			}
 		}
 		usageModel := model
-		plugin, ok := pluginGeneration.GetByModel(model)
-		if !ok {
-			if target, resolved := ResolveTaskModelAlias(pluginGeneration, model); resolved {
-				plugin, ok = pluginGeneration.Get(target.PluginKey)
-				usageModel = target.Declared
-			}
+		providers := taskPricingPlugins(pluginGeneration, model)
+		var plugin *jsplugin.LoadedPlugin
+		if len(providers) > 0 {
+			plugin = providers[0]
+		} else if target, resolved := ResolveTaskModelAlias(pluginGeneration, model); resolved {
+			plugin, _ = pluginGeneration.Get(target.PluginKey)
+			usageModel = target.Declared
 		}
-		if ok && plugin != nil {
+		if plugin != nil {
 			usageSchema, usageExamples := plugin.Meta.UsageForModel(usageModel)
 			pricing.BillingUsageSchema = jsplugin.CloneUsageSchema(usageSchema)
 			pricing.BillingUsageExamples = jsplugin.CloneUsageExamples(usageExamples)
 		}
-		providers := pluginGeneration.PluginsByModel(model)
 		hasProviderOverride, relayed := false, false
 		for _, provider := range providers {
 			if _, configured := billing_setting.GetPluginBillingExpr(provider.Meta.Key, model); configured {

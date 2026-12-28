@@ -224,7 +224,7 @@ func PreviewModelPricingConversion(name string, draft PricingValues) (*ModelPric
 	}
 
 	generation := jsplugin.DefaultRegistry.Generation()
-	if _, task := generation.GetByModel(name); task {
+	if len(taskPricingPlugins(generation, name)) > 0 {
 		return &ModelPricingConversion{UnsupportedReason: "Task pricing must be converted manually using the task usage schema."}, nil
 	}
 	if _, task := ResolveTaskModelAlias(generation, name); task {

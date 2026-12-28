@@ -2,6 +2,7 @@ package model
 
 import (
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,10 +22,11 @@ type TaskAliasTarget struct {
 }
 
 type taskAliasView struct {
-	generation    uint64
-	expiresAt     time.Time
-	byFold        map[string]TaskAliasTarget
-	channelModels map[string]struct{}
+	generation      uint64
+	expiresAt       time.Time
+	byFold          map[string]TaskAliasTarget
+	channelModels   map[string]struct{}
+	pricingBindings map[string][]string
 }
 
 const taskAliasViewTTL = 60 * time.Second
@@ -80,6 +82,26 @@ func ResolveTaskPluginModel(g *jsplugin.RoutingGeneration, name string, models [
 	return target.Alias, target.Declared, true
 }
 
+func taskPricingPlugins(generation *jsplugin.RoutingGeneration, name string) []*jsplugin.LoadedPlugin {
+	plugins := generation.PluginsByModel(name)
+	if generation == nil || name == "" {
+		return plugins
+	}
+	keys := loadFreshTaskAliasView(generation).pricingBindings[name]
+	if len(keys) == 0 {
+		return plugins
+	}
+	for _, key := range keys {
+		if plugin, ok := generation.Get(key); ok {
+			plugins = append(plugins, plugin)
+		}
+	}
+	slices.SortFunc(plugins, func(left, right *jsplugin.LoadedPlugin) int {
+		return strings.Compare(left.Meta.Key, right.Meta.Key)
+	})
+	return plugins
+}
+
 func loadFreshTaskAliasView(g *jsplugin.RoutingGeneration) *taskAliasView {
 	view := taskAliasViewPtr.Load()
 	if taskAliasViewFresh(view, g.Number) {
@@ -117,17 +139,18 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 		genNum = generation.Number
 	}
 	view := &taskAliasView{
-		generation:    genNum,
-		expiresAt:     time.Now().Add(taskAliasViewTTL),
-		byFold:        make(map[string]TaskAliasTarget),
-		channelModels: make(map[string]struct{}),
+		generation:      genNum,
+		expiresAt:       time.Now().Add(taskAliasViewTTL),
+		byFold:          make(map[string]TaskAliasTarget),
+		channelModels:   make(map[string]struct{}),
+		pricingBindings: make(map[string][]string),
 	}
 	if DB == nil {
 		return view
 	}
 
 	var channels []Channel
-	err := DB.Select("id", "type", "models", "model_mapping").
+	err := DB.Select("id", "type", "models", "model_mapping", "setting").
 		Where("status = ?", common.ChannelStatusEnabled).
 		Find(&channels).Error
 	if err != nil {
@@ -139,8 +162,19 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 	for i := range channels {
 		channel := &channels[i]
 		if channel.Type == constant.ChannelTypeTaskPlugin {
+			var binding struct {
+				Key string `json:"task_plugin_key"`
+			}
+			if channel.Setting != nil && common.UnmarshalJsonStr(*channel.Setting, &binding) != nil {
+				binding.Key = ""
+			}
+			plugin, active := generation.Get(binding.Key)
+			dynamic := active && plugin.Meta.HasTaskPart() && len(plugin.Meta.Models) == 0 && len(plugin.Meta.Protocols) > 0
 			for _, name := range channel.GetModels() {
 				view.channelModels[name] = struct{}{}
+				if dynamic && name != "" && !slices.Contains(view.pricingBindings[name], binding.Key) {
+					view.pricingBindings[name] = append(view.pricingBindings[name], binding.Key)
+				}
 			}
 		}
 		mappingJSON := channel.GetModelMapping()

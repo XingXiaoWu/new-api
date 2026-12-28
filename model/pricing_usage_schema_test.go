@@ -31,6 +31,47 @@ export function parseTaskResult() { return {}; }
 `, version, usageSchema)
 }
 
+func TestChannelBoundTaskPricing(t *testing.T) {
+	resetPricingEndpointTestTables(t)
+	require.NoError(t, DB.AutoMigrate(&Option{}))
+	const key = "pricing-usage-probe"
+	const name = "dynamic-quote-model"
+	const expression = `tier("request", u("quote_credits") * 0.12 / 7.3)`
+	source := strings.Replace(pricingUsagePluginSource("1.0.0", `{quote_credits:{type:"number",unit:"credit"}}`), `models: ["pricing-usage-model"]`, `protocols: ["openai_video"], relay:[{incoming_path:"/v1/models",upstream_path:"/v1/models"}]`, 1)
+	source += `export const protocols = {openai_video:{decodeRequest(){return {}},render(){return {}}}};
+export function listArtifacts(){return [];}
+export function buildContentRequest(){return {};}`
+	_, err := jsplugin.DefaultRegistry.Register(source, jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { jsplugin.DefaultRegistry.Unregister(key) })
+	setting := `{"task_plugin_key":"pricing-usage-probe"}`
+	mapping := `{"dynamic-quote-model":"private-upstream-id"}`
+	channel := &Channel{Id: 946, Type: constant.ChannelTypeTaskPlugin, Key: "mock", Status: common.ChannelStatusEnabled, Name: "dynamic", Models: name, Setting: &setting, ModelMapping: &mapping}
+	require.NoError(t, DB.Create(channel).Error)
+	insertPricingEndpointAbility(t, channel.Id, name)
+	InitChannelCache()
+	snapshot, err := GetModelPricingSnapshot([]string{name})
+	require.NoError(t, err)
+	require.Len(t, snapshot.Entries, 1)
+	entry := snapshot.Entries[0]
+	assert.Contains(t, entry.UsageSchema, "quote_credits")
+	require.Len(t, entry.PluginVariants, 1)
+	assert.Equal(t, key, entry.PluginVariants[0].PluginKey)
+	assert.False(t, entry.PluginVariants[0].Stale)
+	assert.Contains(t, pricingByModel(GetPricing())[name].BillingUsageSchema, "quote_credits")
+	draft := PricingValues{"billing_setting.billing_mode": "tiered_expr", "billing_setting.billing_expr": expression}
+	_, err = PreviewModelPricing(name, draft)
+	require.NoError(t, err)
+	override := PricingValues{billing_setting.PluginBillingExprOption: map[string]any{key: expression}}
+	require.NoError(t, ValidateModelPricing(name, override))
+	require.Error(t, ValidateModelPricing("private-upstream-id", draft))
+	require.Error(t, ValidateModelPricing(name, PricingValues{"billing_setting.billing_expr": `u("unknown")`}))
+	require.NoError(t, DB.Model(channel).Update("status", common.ChannelStatusManuallyDisabled).Error)
+	InitChannelCache()
+	require.Error(t, ValidateModelPricing(name, draft))
+	require.Error(t, ValidateModelPricing(name, override))
+}
+
 func TestPricingCarriesTaskUsageSchemaAndRefreshesWithPluginGeneration(t *testing.T) {
 	resetPricingEndpointTestTables(t)
 	const pluginKey = "pricing-usage-probe"
