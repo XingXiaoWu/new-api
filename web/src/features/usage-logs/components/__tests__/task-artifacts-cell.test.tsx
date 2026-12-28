@@ -87,6 +87,7 @@ describe('task artifacts cell', () => {
     vi.stubGlobal('showSaveFilePicker', pick)
     const write = vi.fn()
     const close = vi.fn()
+    const success = vi.spyOn(toast, 'success')
     const destination = new WritableStream({ write, close })
     const source = new TransformStream<Uint8Array, Uint8Array>()
     const writer = source.writable.getWriter()
@@ -106,10 +107,13 @@ describe('task artifacts cell', () => {
     await writer.write(new Uint8Array([1, 2, 3]))
     await waitFor(() => expect(write).toHaveBeenCalledTimes(1))
     expect(close).not.toHaveBeenCalled()
+    expect(success).not.toHaveBeenCalled()
     expect(button).toBeDisabled()
     await writer.close()
     await waitFor(() => expect(button).toBeEnabled())
     expect(close).toHaveBeenCalledOnce()
+    expect(success).toHaveBeenCalledWith('Download complete')
+    expect(button).toHaveAccessibleName('Downloaded')
   })
 
   test('cancelling the save dialog makes no download request', async () => {
@@ -121,6 +125,7 @@ describe('task artifacts cell', () => {
       vi.fn().mockRejectedValue(new DOMException('Cancelled', 'AbortError'))
     )
     const error = vi.spyOn(toast, 'error')
+    const success = vi.spyOn(toast, 'success')
     renderCell(taskLog({ action: 'text_to_video' }), [video])
     await user.click(screen.getByRole('button', { name: 'Artifacts' }))
     const button = screen.getByRole('button', { name: 'Download' })
@@ -128,6 +133,8 @@ describe('task artifacts cell', () => {
     expect(button).toBeEnabled()
     expect(request).not.toHaveBeenCalled()
     expect(error).not.toHaveBeenCalled()
+    expect(success).not.toHaveBeenCalled()
+    expect(button).toHaveAccessibleName('Download')
   })
 
   test('video preview stays in the dialog and Download saves the bytes without opening a tab', async () => {
@@ -169,6 +176,11 @@ describe('task artifacts cell', () => {
       target: '',
     })
     expect(preview).toBeInTheDocument()
+    expect(
+      await screen.findByRole('button', {
+        name: 'Sent to browser for download',
+      })
+    ).toBeEnabled()
   })
 
   test('a failed video download can be retried without navigating or saving an error page', async () => {

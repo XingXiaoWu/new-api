@@ -23,6 +23,7 @@ import {
   Image01Icon,
   MusicNote01Icon,
   RefreshIcon,
+  Tick02Icon,
   Video01Icon,
 } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
@@ -289,7 +290,7 @@ async function downloadVideoArtifact(
         throw error
       })
     await stream.pipeTo(writable)
-    return
+    return 'saved' as const
   }
   const blob = await new Response(stream, {
     headers: { 'Content-Type': mime },
@@ -305,11 +306,13 @@ async function downloadVideoArtifact(
     link.remove()
     setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
   }
+  return 'handed-off' as const
 }
 
 function TaskArtifactCard(props: { artifact: TaskArtifact }) {
   const { t, i18n } = useTranslation()
   const [received, setReceived] = useState<number | null>(null)
+  const [result, setResult] = useState<'saved' | 'handed-off'>()
   const downloading = received !== null
   const isVideo = props.artifact.type === 'video'
   const [mediaFailed, setMediaFailed] = useState(false)
@@ -320,12 +323,26 @@ function TaskArtifactCard(props: { artifact: TaskArtifact }) {
   async function handleVideoDownload() {
     setReceived(0)
     try {
-      await downloadVideoArtifact(props.artifact, setReceived)
+      const outcome = await downloadVideoArtifact(props.artifact, setReceived)
+      if (!outcome) return
+      setResult(outcome)
+      if (outcome === 'saved') {
+        toast.success(t('Download complete'))
+      } else {
+        toast.info(t('Sent to browser for download'))
+      }
     } catch {
+      setResult(undefined)
       toast.error(t('Failed to load artifacts'))
     } finally {
       setReceived(null)
     }
+  }
+
+  let downloadLabel = t('Download')
+  if (!downloading && result === 'saved') downloadLabel = t('Downloaded')
+  if (!downloading && result === 'handed-off') {
+    downloadLabel = t('Sent to browser for download')
   }
 
   let cardContent = (
@@ -406,12 +423,12 @@ function TaskArtifactCard(props: { artifact: TaskArtifact }) {
             <Spinner data-icon='inline-start' />
           ) : (
             <HugeiconsIcon
-              icon={Download01Icon}
+              icon={result ? Tick02Icon : Download01Icon}
               strokeWidth={2}
               data-icon='inline-start'
             />
           )}
-          {t('Download')}
+          {downloadLabel}
           {received !== null && received > 0 && (
             <span className='tabular-nums'>
               {formatBytes(received, toIntlLocale(i18n.language))}
