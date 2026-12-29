@@ -479,6 +479,14 @@ func updatePricing() {
 			// reject it.
 			pricing.OrdinaryPricing = (relayed || ordinaryChannelModels[model]) && !(tieredModel && billingexpr.UsedVars(pricing.BillingExpr)["u"])
 		}
+		if binding, ok := loadFreshTaskAliasView(pluginGeneration).channelPrices[model]; ok {
+			provider, _ := pluginGeneration.Get(binding.PluginKey)
+			schema, examples := provider.Meta.UsageForModels(binding.UpstreamID, model)
+			pricing.BillingMode = billing_setting.BillingModeTieredExpr
+			pricing.BillingExpr = binding.BillingExpr
+			pricing.BillingUsageSchema = jsplugin.CloneUsageSchema(schema)
+			pricing.BillingUsageExamples = jsplugin.CloneUsageExamples(examples)
+		}
 		pricingMap = append(pricingMap, pricing)
 	}
 

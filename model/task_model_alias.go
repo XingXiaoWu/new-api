@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"sync"
@@ -27,6 +28,7 @@ type taskAliasView struct {
 	byFold          map[string]TaskAliasTarget
 	channelModels   map[string]struct{}
 	pricingBindings map[string][]string
+	channelPrices   map[string]ChannelModelBinding
 }
 
 const taskAliasViewTTL = 60 * time.Second
@@ -133,6 +135,12 @@ type taskAliasDraft struct {
 	byPlugin  map[string]map[string]struct{}
 }
 
+// HasChannelModelPrice is only for lists already scoped to enabled groups.
+func HasChannelModelPrice(name string) bool {
+	_, ok := loadFreshTaskAliasView(jsplugin.DefaultRegistry.Generation()).channelPrices[name]
+	return ok
+}
+
 func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 	genNum := uint64(0)
 	if generation != nil {
@@ -158,9 +166,21 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 		return view
 	}
 
+	// The catalog is keyed by name, so never publish a single channel's
+	// expression for a name that has become shared.
+	owners := make(map[string]int)
+	routes := make(map[int]*jsplugin.LoadedPlugin)
+	mappings := make(map[int]map[string]string)
 	drafts := make(map[string]*taskAliasDraft)
 	for i := range channels {
 		channel := &channels[i]
+		for _, name := range channel.GetModels() {
+			if owner, seen := owners[name]; seen && owner != channel.Id {
+				owners[name] = 0
+			} else {
+				owners[name] = channel.Id
+			}
+		}
 		if channel.Type == constant.ChannelTypeTaskPlugin {
 			var binding struct {
 				Key string `json:"task_plugin_key"`
@@ -169,6 +189,9 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 				binding.Key = ""
 			}
 			plugin, active := generation.Get(binding.Key)
+			if active && SupportsModelSync(context.Background(), plugin) {
+				routes[channel.Id] = plugin
+			}
 			dynamic := active && plugin.Meta.HasTaskPart() && len(plugin.Meta.Models) == 0 && len(plugin.Meta.Protocols) > 0
 			for _, name := range channel.GetModels() {
 				view.channelModels[name] = struct{}{}
@@ -185,6 +208,9 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 		if err := common.UnmarshalJsonStr(mappingJSON, &modelMap); err != nil {
 			common.SysError(common.LogText("task alias view: channel %d model_mapping: %s", channel.Id, err.Error()))
 			continue
+		}
+		if routes[channel.Id] != nil {
+			mappings[channel.Id] = modelMap
 		}
 		inModels := make(map[string]struct{})
 		for _, modelName := range channel.GetModels() {
@@ -257,6 +283,21 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 			Alias:     alias,
 			Declared:  declared,
 			PluginKey: pluginKey,
+		}
+	}
+	if len(routes) > 0 {
+		var rows []ChannelModelBinding
+		if err := DB.Find(&rows).Error; err != nil {
+			common.SysError("cannot load channel model prices")
+			return view
+		}
+		view.channelPrices = make(map[string]ChannelModelBinding)
+		for _, b := range rows {
+			plugin := routes[b.ChannelID]
+			mapping := mappings[b.ChannelID]
+			if plugin != nil && owners[b.Alias] == b.ChannelID && mapping[b.UpstreamID] == "" && b.matches(plugin, mapping[b.Alias]) {
+				view.channelPrices[b.Alias] = b
+			}
 		}
 	}
 	return view

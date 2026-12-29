@@ -322,3 +322,13 @@ export interface ReportRecord {
 }
 /** Runs once per finished request (per response.create on a Responses WebSocket, per response.done in a Realtime session, and per task at its final state, from the instances that matched its submission), off the request path, for the plan's enabled global, group and last-attempt channel instances. Not a stage: the return value is ignored, and a throw, a timeout or a passed memory limit only writes a system log warning. Requests past the queue limits (256 requests, 64 MiB) are dropped. May call utils.fetch. */
 export declare function report(ctx: TransformContext, record: ReportRecord): void;
+
+/** Optional new-api administrator channel-sync hook. It is not a required capability. The host performs only bounded relative-path GETs and supplies ordered parsed responses. */
+export interface ModelSyncResponse {status: 200; body: Readonly<Record<string, JSONValue>>}
+export interface ModelSyncItem {alias: string; upstream_id: string; billing_expr: string; description: string}
+export type ModelSyncContext =
+  | {stage: "list"}
+  | {stage: "details"; lists: readonly ModelSyncResponse[]}
+  | {stage: "compile"; lists: readonly ModelSyncResponse[]; details: readonly ModelSyncResponse[]; /** UUID to alias from confirmed bindings for this channel only. */ previous: Readonly<Record<string, string>>};
+export type ModelSyncResult = {requests: readonly {path: string}[]} | {items: readonly ModelSyncItem[]};
+export declare function modelSync(ctx: ModelSyncContext): ModelSyncResult;
