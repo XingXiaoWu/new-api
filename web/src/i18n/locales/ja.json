@@ -5681,6 +5681,8 @@
     "Resetting...": "リセット中...",
     "Resize column": "列幅を変更",
     "Resolve Conflicts": "競合を解決",
+    "Offline models to remove ({{total}})": "削除予定の提供終了モデル ({{total}})",
+    "Missing routes to restore ({{total}})": "復元予定のルート ({{total}})",
     "Resolve conflicts before syncing.": "同期する前に競合を解決してください。",
     "Resolve the conflict on the Installed tab, then install again.": "「インストール済み」タブで競合を解消してから、もう一度インストールしてください。",
     "Resource Configuration": "リソース設定",

@@ -5681,6 +5681,8 @@
     "Resetting...": "Réinitialisation...",
     "Resize column": "Redimensionner la colonne",
     "Resolve Conflicts": "Résoudre les conflits",
+    "Offline models to remove ({{total}})": "Modèles hors ligne à retirer ({{total}})",
+    "Missing routes to restore ({{total}})": "Routes à restaurer ({{total}})",
     "Resolve conflicts before syncing.": "Résolvez les conflits avant la synchronisation.",
     "Resolve the conflict on the Installed tab, then install again.": "Résolvez le conflit dans l’onglet Installés, puis réinstallez.",
     "Resource Configuration": "Configuration des ressources",

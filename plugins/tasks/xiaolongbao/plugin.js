@@ -339,7 +339,7 @@ function syncCatalog(lists) {
       const id = row?.id;
       if (typeof id !== "string" || !modelUUID.test(id) || id !== id.toLowerCase() || rows.has(id) || (row.type != null && row.type !== kind))
         throw new Error(kind + " 模型目录的 UUID 重复、无效或类型不符");
-      rows.set(id, { id, type: kind, name: row.name, group: row.group, description: row.description });
+      rows.set(id, { id, type: kind, name: row.name, group: row.group, description: row.description, row });
     }
   }
   return [...rows.keys()].sort().map((id) => rows.get(id));
@@ -363,7 +363,7 @@ function syncFamily(row) {
   return series + "-标准";
 }
 
-function syncAliasAllocator(previous) {
+function syncAliasAllocator(previous, reserved) {
   if (!plainObject(previous)) throw new Error("缺少渠道历史别名表");
   const used = new Set();
   const highest = new Map();
@@ -375,6 +375,7 @@ function syncAliasAllocator(previous) {
     used.add(alias);
     highest.set(match[1], Math.max(highest.get(match[1]) || 0, Number(match[2])));
   }
+  for (const alias of reserved) used.add(alias);
   return (row, unit) => {
     const alias = previous[row.id];
     if (alias) {
@@ -382,7 +383,8 @@ function syncAliasAllocator(previous) {
       return alias;
     }
     const base = unit + "-" + syncFamily(row);
-    const serial = (highest.get(base) || 0) + 1;
+    let serial = (highest.get(base) || 0) + 1;
+    while (Number.isSafeInteger(serial) && used.has(base + "-" + serial)) serial++;
     if (!Number.isSafeInteger(serial)) throw new Error("模型别名序号超限");
     highest.set(base, serial);
     return base + "-" + serial;
@@ -390,32 +392,52 @@ function syncAliasAllocator(previous) {
 }
 
 // Only publish known generation parameters, never raw upstream responses.
+function syncCell(value) {
+  return String(value).replace(/\s+/g, " ").trim().replace(/[\\|`*_\[\]<>~&]/g, (ch) => "&#" + ch.charCodeAt(0) + ";");
+}
+
+function syncTable(headers, rows) {
+  const line = (cells) => "| " + cells.join(" | ") + " |";
+  return [line(headers), line(headers.map(() => "---")), ...rows.map(line)].join("\n");
+}
+
+function syncMode(mode, type) {
+  const id = modeID(mode);
+  const labels = new Map([
+    ["text", type === "image" ? "文生图" : "文生视频"], ["reference", type === "image" ? "参考图生成" : "参考素材生成"],
+    ["references", "多素材参考"], ["first_frame", "首帧生成"], ["first_last_frame", "首尾帧生成"],
+    ["image", "图生视频"], ["edit", "编辑"], ["extend", "续写"],
+  ]);
+  return labels.get(id) || syncCell(id);
+}
+
 function syncParameters(spec) {
   const params = [];
   const caps = spec.capabilities || {};
-  for (const [key, label] of [["sizes", "尺寸"], ["resolutions", "分辨率"], ["aspect_ratios", "画幅"], ["default_resolution", "默认分辨率"], ["max_reference_images", "参考图上限"]]) {
+  for (const [key, label] of [["sizes", "尺寸"], ["resolutions", "分辨率"], ["aspect_ratios", "画幅"], ["default_resolution", "默认分辨率"], ["max_reference_images", "参考图上限"], ["prompt_max_characters", "提示词字数上限"]]) {
     const value = spec[key] ?? caps[key];
     if (value == null) continue;
     const values = Array.isArray(value) ? value : [value];
     if (values.some((v) => typeof v !== "string" && !Number.isFinite(v))) throw new Error("模型参数无效");
-    if (values.length) params.push(label + " " + values.join("、"));
+    if (values.length) params.push(label + "：" + values.map(syncCell).join("、"));
   }
   const assets = assetRules(spec.assets ?? caps.assets) || {};
-  for (const kind of ["image", "video", "audio"]) {
+  for (const [kind, label] of [["image", "参考图"], ["video", "参考视频"], ["audio", "参考音频"]]) {
     const rule = assets[kind] ?? assets[kind + "s"];
     if (!rule) continue;
     const limits = [];
-    for (const key of ["min_count", "max_count", "min_seconds", "max_seconds", "max_size_mb", "formats"]) {
-      const value = rule[key];
-      if (Number.isFinite(value) || (Array.isArray(value) && value.every((v) => typeof v === "string"))) limits.push(key + "=" + value);
+    for (const [key, title, unit] of [["min_count", "至少", "个"], ["max_count", "最多", "个"], ["min_seconds", "最短", " 秒"], ["max_seconds", "最长", " 秒"], ["max_size_mb", "最大", " MB"]]) {
+      if (Number.isFinite(rule[key])) limits.push(title + rule[key] + unit);
     }
-    params.push(kind + (limits.length ? " " + limits.join(" ") : ""));
+    if (Array.isArray(rule.formats) && rule.formats.every((v) => typeof v === "string")) limits.push(rule.formats.map(syncCell).join("、"));
+    params.push(limits.length ? label + "：" + limits.join("，") : "支持" + label);
   }
-  return params.join("；");
+  return params;
 }
 
 // Convert decimal credits to yuan without rounding fractional prices to cents.
-function syncYuan(credits, fen) {
+function syncYuan(credits) {
+  const fen = 12;
   if (!Number.isFinite(credits) || credits <= 0 || !/^\d+(\.\d+)?$/.test(String(credits))) throw new Error("上游积分报价缺失或无效");
   const [whole, fraction = ""] = String(credits).split(".");
   const amount = Number(whole + fraction);
@@ -426,10 +448,6 @@ function syncYuan(credits, fen) {
   return digits.slice(0, -scale) + "." + decimals;
 }
 
-function syncPrice(credits, unit) {
-  return "上游 " + credits + " 积分/" + unit + "（成本 " + syncYuan(credits, 10) + " 元），本站 " + syncYuan(credits, 12) + " 元/" + unit;
-}
-
 function syncImagePrices(row, lines) {
   if ((row.price_kind != null && !["per_request", "resolution_per_request"].includes(row.price_kind)) ||
       (row.price_rules != null && (!plainObject(row.price_rules) || Object.keys(row.price_rules).length))) throw new Error("图片计价方式不明确");
@@ -438,12 +456,22 @@ function syncImagePrices(row, lines) {
   const tiers = Object.keys(prices).sort();
   if (tiers.length) {
     if (tiers.some((res) => !res.trim()) || row.resolutions?.some((res) => !tiers.includes(res))) throw new Error("图片分辨率报价缺失");
-    for (const res of tiers) lines.push(res + "：" + syncPrice(prices[res], "次"));
+    lines.push(syncTable(["分辨率", "价格（元/次）"], tiers.map((res) => [syncCell(res), syncYuan(prices[res])])));
   } else {
     if (row.price_kind === "resolution_per_request") throw new Error("图片分档报价缺失");
-    lines.push(syncPrice(row.credit_price, "次"));
+    lines.push(syncYuan(row.credit_price) + " 元/次");
   }
   return "次";
+}
+
+function syncDurations(values) {
+  const ranges = [];
+  for (let i = 0; i < values.length; i++) {
+    const start = values[i];
+    while (values[i + 1] === values[i] + 1) i++;
+    ranges.push(start === values[i] ? start : start + "–" + values[i]);
+  }
+  return ranges.join("、");
 }
 
 function syncVideoPrices(row, lines) {
@@ -452,6 +480,8 @@ function syncVideoPrices(row, lines) {
   if (!rules || !Object.keys(rules).length || !["per_request", "per_second", "resolution_per_request", "resolution_per_second", "resolution_matrix"].includes(kind))
     throw new Error("视频计价方式缺失或无效");
   let unit = kind === "resolution_matrix" ? null : kind.endsWith("per_request") ? "次" : "秒";
+  const rates = [];
+  const totalsBySpec = new Map();
   const uncovered = new Set(Object.keys(rules));
   for (const res of Object.keys(rules).sort()) {
     const rule = rules[res];
@@ -460,9 +490,9 @@ function syncVideoPrices(row, lines) {
     if (unit && current !== unit) throw new Error("视频计价单位冲突");
     unit = current;
     if (unit === "秒") {
-      if (rule.kind === "base_plus_second") lines.push(res + " 基础费：" + syncPrice(rule.base_credits, "次"));
-      else if (rule.base_credits != null && rule.base_credits !== 0) throw new Error("视频基础费与规则冲突");
-      lines.push(res + " 时长费：" + syncPrice(rule.credits_per_second, "秒"));
+      if (rule.kind !== "base_plus_second" && rule.base_credits != null && rule.base_credits !== 0) throw new Error("视频基础费与规则冲突");
+      const base = rule.kind === "base_plus_second" ? syncYuan(rule.base_credits) + " 元/次 + " : "";
+      rates.push([syncCell(res), base + syncYuan(rule.credits_per_second) + " 元/秒"]);
     }
   }
   // prices[resolution][seconds] already includes the whole generation. Group
@@ -488,19 +518,23 @@ function syncVideoPrices(row, lines) {
         if (!groups.has(credits)) groups.set(credits, []);
         groups.get(credits).push(n);
       }
-      const label = mode.id + " " + res + " ";
-      if (groups.size > 3) {
-        const table = [];
-        for (const [credits, values] of groups) table.push(values.join("、") + "=" + credits + "/" + syncYuan(credits, 12));
-        lines.push(label + "每次总价（时长秒=上游积分/本站元）：" + table.join("；"));
-      } else {
-        for (const [credits, values] of groups) lines.push(label + values.join("、") + "秒总价：" + syncPrice(credits, "次"));
+      for (const [credits, values] of groups) {
+        const price = syncYuan(credits);
+        const duration = syncDurations(values);
+        const key = JSON.stringify([res, duration, price]);
+        if (!totalsBySpec.has(key)) totalsBySpec.set(key, { modes: [], spec: [syncCell(res), duration, price] });
+        totalsBySpec.get(key).modes.push(syncMode(mode, row.type));
       }
     }
   }
   if (uncovered.size) throw new Error("视频分档报价缺失");
+  if (rates.length) lines.push(syncTable(["分辨率", "计费标准"], rates));
+  const totals = [...totalsBySpec.values()];
+  const shared = totals.every((item) => item.modes.length === row.modes.length);
+  const titles = ["分辨率", "时长（秒）", "总价（元/次）"];
+  lines.push(syncTable(shared ? titles : ["模式", ...titles], totals.map(({ modes, spec }) => shared ? spec : [modes.join("、"), ...spec])));
   if (row.includes_reference_video_duration === true || row.quote?.bills_reference_seconds === true)
-    lines.push("参考视频时长另计，以服务端实测时长和实际报价为准。");
+    lines.push("> 参考视频时长另计，按实际时长结算。");
   return unit;
 }
 
@@ -515,36 +549,58 @@ function syncItem(entry, response, allocate) {
   for (const key of ["id", "name", "variant_name"]) {
     if (entry.group?.[key] != null && entry.group[key] !== group?.[key]) throw new Error("模型分组已变更");
   }
-  const lines = ["上游模型：" + [group?.name, group?.variant_name, row.name].filter(Boolean).join(" / ")];
-  const description = row.description ?? entry.description;
-  if (typeof description === "string" && description.trim()) lines.push("上游描述：" + description.trim());
-  const params = syncParameters(row);
-  if (params) lines.push(params);
   if (!Array.isArray(row.modes) || !row.modes.length) throw new Error("缺少生成模式");
   const modes = new Set();
+  const options = new Map();
   for (const mode of row.modes) {
     const id = modeID(mode);
     if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,48}$/.test(id) || modes.has(id)) throw new Error("生成模式重复或无效");
     modes.add(id);
-    const options = syncParameters(mode);
-    lines.push("模式 " + id + (options ? "：" + options : ""));
+    const params = syncParameters(mode).join("；");
+    if (!options.has(params)) options.set(params, []);
+    options.get(params).push(syncMode(mode, row.type));
   }
-  lines.push("上游 10 积分 = 1 元；本站加价 20%，每积分 0.12 元。按实际单次报价结算。");
+  const lines = ["**本站价格**"];
   const unit = row.type === "image" ? syncImagePrices(row, lines) : syncVideoPrices(row, lines);
+  const params = syncParameters(row);
+  if (options.size === 1) {
+    const [extra, names] = [...options][0];
+    params.unshift("生成模式：" + names.join("、"));
+    if (extra) params.push(...extra.split("；"));
+  }
+  lines.push("**生成参数**");
+  if (params.length) lines.push([...new Set(params)].map((p) => "- " + p).join("\n"));
+  if (options.size > 1) lines.push(syncTable(["生成模式", "参数与限制"], [...options].map(([p, names]) => [names.join("、"), p || "—"])));
   const alias = allocate({ ...entry, name: row.name, group }, unit);
-  return { alias, upstream_id: row.id, billing_expr: syncExpression, description: lines.join("\n") };
+  return { alias, upstream_id: row.id, billing_expr: syncExpression, description: lines.join("\n\n") };
+}
+
+// Full catalog rows carry the same pricing and capabilities as the detail
+// endpoint. Fetch only summaries to avoid exhausting the vendor rate limit.
+function needsDetail({ row, type }) {
+  if (!row.name || !row.type || !Array.isArray(row.modes) || !row.modes.length) return true;
+  if (type === "image") return row.credit_price == null && !row.resolution_prices;
+  return !row.price_kind || !row.price_rules || row.modes.some((mode) => !mode?.prices);
 }
 
 // list -> details(lists) -> compile(lists, details, previous: UUID -> alias).
 // The host supplies the same ordered lists to both stages. No plugin-global
 // state, network calls or writes: an error anywhere rejects the entire batch.
-export function modelSync({ stage, lists, details, previous }) {
+export function modelSync({ stage, lists, details, previous, reserved = [] }) {
   if (stage === "list") return { requests: syncTypes.map((kind) => ({ path: "/v1/models?type=" + kind })) };
   const entries = syncCatalog(lists);
-  if (stage === "details") return { requests: entries.map(({ id }) => ({ path: "/v1/models/" + id })) };
-  if (stage !== "compile" || !Array.isArray(details) || details.length !== entries.length) throw new Error("模型详情不完整");
-  const allocate = syncAliasAllocator(previous);
-  return { items: entries.map((entry, index) => syncItem(entry, details[index], allocate)) };
+  const missing = entries.filter(needsDetail);
+  if (stage === "details") return {
+    item_count: entries.length,
+    requests: missing.map(({ id }) => ({ path: "/v1/models/" + id })),
+  };
+  if (stage !== "compile" || !Array.isArray(details) || details.length !== missing.length) throw new Error("模型详情不完整");
+  const allocate = syncAliasAllocator(previous, reserved);
+  let index = 0;
+  return { mirror_catalog: true, avoid_priced_aliases: true, items: entries.map((entry) => {
+    const response = needsDetail(entry) ? details[index++] : { status: 200, body: entry.row };
+    return syncItem(entry, response, allocate);
+  }) };
 }
 
 function modeID(item) {

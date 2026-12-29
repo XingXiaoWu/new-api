@@ -37,17 +37,20 @@ type ModelSyncItem struct {
 }
 
 type ModelSyncPreview struct {
+	Removed   []string        `json:"removed,omitempty"`
+	Repaired  []string        `json:"repaired,omitempty"`
 	Version   string          `json:"version"`
 	Items     []ModelSyncItem `json:"items"`
 	Conflicts []string        `json:"conflicts"`
 }
 
 type ChannelModelSync struct {
-	channel    *Channel
-	plugin     *jsplugin.LoadedPlugin
-	generation uint64
-	bindings   []ChannelModelBinding
-	Items      []ModelSyncItem
+	MirrorCatalog bool
+	channel       *Channel
+	plugin        *jsplugin.LoadedPlugin
+	generation    uint64
+	bindings      []ChannelModelBinding
+	Items         []ModelSyncItem
 }
 
 func SupportsModelSync(ctx context.Context, p *jsplugin.LoadedPlugin) bool {
@@ -113,7 +116,7 @@ func (p *ChannelModelSync) Previous() map[string]string {
 }
 
 func (p *ChannelModelSync) version(ch *Channel, bindings []ChannelModelBinding) (string, error) {
-	data, err := common.Marshal([]any{ch.Id, ch.Type, ch.Status, ch.Setting, ch.BaseURL, ch.Key, ch.Models, ch.ModelMapping, ch.Group, ch.ChannelInfo.IsMultiKey, ch.ChannelInfo.MultiKeyStatusList, p.plugin.Meta.Key, p.plugin.Meta.Version, p.generation, bindings, p.Items})
+	data, err := common.Marshal([]any{ch.Id, ch.Type, ch.Status, ch.Setting, ch.BaseURL, ch.Key, ch.Models, ch.ModelMapping, ch.Group, ch.ChannelInfo.IsMultiKey, ch.ChannelInfo.MultiKeyStatusList, p.plugin.Meta.Key, p.plugin.Meta.Version, p.generation, bindings, p.Items, p.MirrorCatalog})
 	if err != nil {
 		return "", err
 	}
@@ -173,7 +176,7 @@ func (p *ChannelModelSync) Reconcile(ctx context.Context, version string) (*Mode
 			return ErrMetadataSyncConflict
 		}
 		var metadata []Model
-		if err := read().Select("id", "model_name", "name_rule", "description", "sync_official").Find(&metadata).Error; err != nil {
+		if err := read().Select("id", "model_name", "name_rule", "description", "sync_official", "remark", "icon", "tags", "vendor_id", "endpoints", "status").Find(&metadata).Error; err != nil {
 			return err
 		}
 		prices, _, duplicates, err := readModelPricingMaps(read())
@@ -183,7 +186,7 @@ func (p *ChannelModelSync) Reconcile(ctx context.Context, version string) (*Mode
 		if len(duplicates) > 0 {
 			preview.Conflicts = append(preview.Conflicts, "Duplicate pricing settings")
 		}
-		mapping, owned := p.checkConflicts(preview, channels, bindings, metadata, prices)
+		mapping, owned, obsolete := p.checkConflicts(preview, channels, bindings, metadata, prices)
 		if !p.current() {
 			return ErrMetadataSyncConflict
 		}
@@ -193,7 +196,7 @@ func (p *ChannelModelSync) Reconcile(ctx context.Context, version string) (*Mode
 		if len(preview.Conflicts) > 0 {
 			return ErrMetadataSyncConflict
 		}
-		changed, err = p.write(tx, &ch, mapping, owned)
+		changed, err = p.write(tx, &ch, mapping, owned, preview, obsolete)
 		if err != nil {
 			return err
 		}
@@ -213,7 +216,7 @@ func (p *ChannelModelSync) Reconcile(ctx context.Context, version string) (*Mode
 
 func descriptionHash(text string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(text))) }
 
-func (p *ChannelModelSync) checkConflicts(preview *ModelSyncPreview, channels []Channel, bindings []ChannelModelBinding, metadata []Model, prices map[string]map[string]any) (map[string]string, map[string]ChannelModelBinding) {
+func (p *ChannelModelSync) checkConflicts(preview *ModelSyncPreview, channels []Channel, bindings []ChannelModelBinding, metadata []Model, prices map[string]map[string]any) (map[string]string, map[string]ChannelModelBinding, []int) {
 	conflict := func(alias, reason string) { preview.Conflicts = append(preview.Conflicts, alias+": "+reason) }
 	owned := make(map[string]ChannelModelBinding)
 	reserved := make(map[string]bool)
@@ -252,9 +255,12 @@ func (p *ChannelModelSync) checkConflicts(preview *ModelSyncPreview, channels []
 		}
 	}
 	candidates := make(map[string]string)
+	ids := make(map[string]bool)
+	models := p.channel.GetModels()
 	for _, item := range p.Items {
 		name := item.Alias
 		candidates[name] = item.UpstreamID
+		ids[item.UpstreamID] = true
 		b, confirmed := owned[name]
 		if _, chain := mapping[item.UpstreamID]; reserved[strings.ToLower(name)] || chain {
 			conflict(name, "Channel model or mapping already in use")
@@ -268,8 +274,12 @@ func (p *ChannelModelSync) checkConflicts(preview *ModelSyncPreview, channels []
 		if confirmed && !b.matches(p.plugin, item.UpstreamID) {
 			conflict(name, "Confirmed upstream or usage schema changed")
 		}
-		if confirmed && (mapping[name] != b.UpstreamID || !slices.Contains(p.channel.GetModels(), name)) {
-			conflict(name, "Confirmed channel mapping changed")
+		if target, exists := mapping[name]; confirmed && (target != b.UpstreamID || !slices.Contains(models, name)) {
+			if !p.MirrorCatalog || (exists && target != b.UpstreamID) {
+				conflict(name, "Confirmed channel mapping changed")
+			} else {
+				preview.Repaired = append(preview.Repaired, name)
+			}
 		}
 		match := false
 		for _, meta := range metadata {
@@ -291,17 +301,66 @@ func (p *ChannelModelSync) checkConflicts(preview *ModelSyncPreview, channels []
 			conflict(name, "Existing price configuration")
 		}
 	}
+	// Only a complete catalog can retire bindings. A renamed ID is not a deletion.
+	var obsolete []int
 	for _, b := range p.bindings {
-		if candidates[b.Alias] != b.UpstreamID {
+		if candidates[b.Alias] == b.UpstreamID {
+			continue
+		}
+		if !p.MirrorCatalog || b.PluginKey != p.plugin.Meta.Key || candidates[b.Alias] != "" || ids[b.UpstreamID] {
 			conflict(b.Alias, "Confirmed model missing or renamed")
+			continue
+		}
+		if target, ok := mapping[b.Alias]; ok && target != b.UpstreamID {
+			conflict(b.Alias, "Confirmed channel mapping changed")
+			continue
+		}
+		preview.Removed = append(preview.Removed, b.Alias)
+		// Metadata is global. Keep records referenced elsewhere or edited by an admin.
+		if reserved[strings.ToLower(b.Alias)] {
+			continue
+		}
+		for _, m := range metadata {
+			if m.Id == b.MetaID && m.ModelName == b.Alias && m.NameRule == NameRuleExact && m.SyncOfficial == 0 && m.Status == 1 &&
+				(m.Remark == nil || *m.Remark == "") && m.Icon == "" && m.Tags == "" && m.VendorID == 0 && m.Endpoints == "" && descriptionHash(m.Description) == b.DescriptionHash {
+				obsolete = append(obsolete, m.Id)
+			}
 		}
 	}
-	return mapping, owned
+	return mapping, owned, obsolete
 }
 
-func (p *ChannelModelSync) write(tx *gorm.DB, ch *Channel, mapping map[string]string, owned map[string]ChannelModelBinding) (bool, error) {
+func (p *ChannelModelSync) write(tx *gorm.DB, ch *Channel, mapping map[string]string, owned map[string]ChannelModelBinding, preview *ModelSyncPreview, obsolete []int) (bool, error) {
 	now := common.GetTimestamp()
-	changed, added := false, false
+	routesChanged := len(preview.Removed) > 0 || len(preview.Repaired) > 0
+	changed := routesChanged
+	models := ch.GetModels()
+	if len(preview.Removed) > 0 {
+		removed := make(map[string]bool, len(preview.Removed))
+		for _, alias := range preview.Removed {
+			removed[alias] = true
+			delete(mapping, alias)
+		}
+		models = slices.DeleteFunc(models, func(name string) bool { return removed[name] })
+		result := tx.Where("channel_id = ? AND plugin_key = ? AND alias IN ?", ch.Id, p.plugin.Meta.Key, preview.Removed).Delete(&ChannelModelBinding{})
+		if result.Error != nil {
+			return false, result.Error
+		}
+		if result.RowsAffected != int64(len(preview.Removed)) {
+			return false, ErrMetadataSyncConflict
+		}
+		if len(obsolete) > 0 {
+			if err := tx.Delete(&Model{}, obsolete).Error; err != nil {
+				return false, err
+			}
+		}
+	}
+	for _, name := range preview.Repaired {
+		mapping[name] = owned[name].UpstreamID
+		if !slices.Contains(models, name) {
+			models = append(models, name)
+		}
+	}
 	for _, item := range p.Items {
 		hash := descriptionHash(item.Description)
 		if old, ok := owned[item.Alias]; ok {
@@ -332,13 +391,11 @@ func (p *ChannelModelSync) write(tx *gorm.DB, ch *Channel, mapping map[string]st
 			return false, err
 		}
 		mapping[item.Alias] = item.UpstreamID
-		if ch.Models != "" && !strings.HasSuffix(ch.Models, ",") {
-			ch.Models += ","
-		}
-		ch.Models += item.Alias
-		changed, added = true, true
+		models = append(models, item.Alias)
+		changed, routesChanged = true, true
 	}
-	if added {
+	if routesChanged {
+		ch.Models = strings.Join(models, ",")
 		raw, err := common.Marshal(mapping)
 		if err != nil || len(raw) > 65535 || len(ch.Models) > 65535 {
 			return false, ErrMetadataSyncConflict

@@ -100,13 +100,28 @@ func collectChannelModels(ctx context.Context, id int) (*model.ChannelModelSync,
 	defer tick.Stop()
 	budget := 16 << 20
 	seen := make(map[string]bool)
+	expectedItems := 0
 	read := func(input map[string]any, limit int) ([]map[string]any, error) {
 		var stage struct {
-			Requests []struct {
+			ItemCount *int `json:"item_count"`
+			Requests  []struct {
 				Path string `json:"path"`
 			} `json:"requests"`
 		}
-		if plugin.Engine.CallInto(ctx, &stage, "modelSync", input) != nil || len(stage.Requests) == 0 || len(stage.Requests) > limit {
+		if plugin.Engine.CallInto(ctx, &stage, "modelSync", input) != nil || stage.Requests == nil || len(stage.Requests) > limit {
+			return nil, errModelSync
+		}
+		// Complete catalogs can supply some or all items without detail GETs.
+		// Legacy hooks still require exactly one detail request per item.
+		if input["stage"] == "details" {
+			expectedItems = len(stage.Requests)
+			if stage.ItemCount != nil {
+				expectedItems = *stage.ItemCount
+			}
+			if expectedItems < 1 || expectedItems > limit || expectedItems < len(stage.Requests) {
+				return nil, errModelSync
+			}
+		} else if len(stage.Requests) == 0 {
 			return nil, errModelSync
 		}
 		results := make([]map[string]any, 0, len(stage.Requests))
@@ -140,11 +155,39 @@ func collectChannelModels(ctx context.Context, id int) (*model.ChannelModelSync,
 	if err != nil {
 		return nil, err
 	}
+	previous := plan.Previous()
+	input := map[string]any{"stage": "compile", "lists": lists, "details": details, "previous": previous}
 	var compiled struct {
-		Items []model.ModelSyncItem `json:"items"`
+		MirrorCatalog      bool                  `json:"mirror_catalog"`
+		Items              []model.ModelSyncItem `json:"items"`
+		AvoidPricedAliases bool                  `json:"avoid_priced_aliases"`
 	}
-	if plugin.Engine.CallInto(ctx, &compiled, "modelSync", map[string]any{"stage": "compile", "lists": lists, "details": details, "previous": plan.Previous()}) != nil || len(compiled.Items) != len(details) {
-		return nil, errModelSync
+	// Only share collisions on proposed names, never pricing values or the
+	// complete site catalog. Recompile locally, without repeating any GETs.
+	for attempt := 0; ; attempt++ {
+		compiled.MirrorCatalog = false
+		compiled.Items = nil
+		compiled.AvoidPricedAliases = false
+		if plugin.Engine.CallInto(ctx, &compiled, "modelSync", input) != nil || len(compiled.Items) != expectedItems {
+			return nil, errModelSync
+		}
+		if !compiled.AvoidPricedAliases || attempt == 2 {
+			break
+		}
+		reserved, _ := input["reserved"].([]string)
+		before := len(reserved)
+		for _, item := range compiled.Items {
+			if previous[item.UpstreamID] != "" || !validSyncName(item.Alias) || len(item.Alias) > 512 {
+				continue
+			}
+			if _, _, ok := billing_setting.ResolveTaskBillingExpr(plugin.Meta.Key, item.Alias, ""); ok {
+				reserved = append(reserved, item.Alias)
+			}
+		}
+		if len(reserved) == before {
+			break
+		}
+		input["reserved"] = reserved
 	}
 	names := make(map[string]bool)
 	ids := make(map[string]bool)
@@ -169,6 +212,7 @@ func collectChannelModels(ctx context.Context, id int) (*model.ChannelModelSync,
 			return nil, errModelSync
 		}
 	}
+	plan.MirrorCatalog = compiled.MirrorCatalog
 	plan.Items = compiled.Items
 	return plan, nil
 }

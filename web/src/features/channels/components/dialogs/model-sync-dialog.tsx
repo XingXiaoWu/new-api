@@ -25,6 +25,7 @@ import { EmptyState } from '@/components/empty-state'
 import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { Markdown } from '@/components/ui/markdown'
 import { modelsQueryKeys } from '@/features/models/lib/query-keys'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
@@ -137,6 +138,26 @@ export function ModelSyncDialog(props: ModelSyncDialogProps) {
               </AlertDescription>
             </Alert>
           )}
+          {!!data.removed?.length && (
+            <Alert variant='destructive'>
+              <AlertTitle>
+                {t('Offline models to remove ({{total}})', {
+                  total: data.removed.length,
+                })}
+              </AlertTitle>
+              <AlertDescription>{data.removed.join(', ')}</AlertDescription>
+            </Alert>
+          )}
+          {!!data.repaired?.length && (
+            <details className='rounded-md border p-3'>
+              <summary className='cursor-pointer'>
+                {t('Missing routes to restore ({{total}})', {
+                  total: data.repaired.length,
+                })}
+              </summary>
+              <p className='mt-2'>{data.repaired.join(', ')}</p>
+            </details>
+          )}
           {!data.items.length && !data.conflicts.length && (
             <EmptyState
               className='min-h-32'
@@ -160,9 +181,14 @@ export function ModelSyncDialog(props: ModelSyncDialogProps) {
                     {t('Billing expression')}:{' '}
                     <code className='text-xs'>{item.billing_expr}</code>
                   </p>
-                  {item.description && (
-                    <p className='whitespace-pre-wrap'>{item.description}</p>
-                  )}
+                  {item.description &&
+                    (/^\*\*[^\n]+\*\*\r?\n\r?\n/.test(item.description) ? (
+                      <Markdown className='mt-2 min-w-0 text-sm leading-relaxed [&_table]:my-2 [&_td]:py-1 [&_th]:py-1'>
+                        {item.description}
+                      </Markdown>
+                    ) : (
+                      <p className='whitespace-pre-wrap'>{item.description}</p>
+                    ))}
                 </li>
               ))}
             </ul>

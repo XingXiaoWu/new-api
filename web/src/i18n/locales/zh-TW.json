@@ -5681,6 +5681,8 @@
     "Resetting...": "重置中...",
     "Resize column": "調整欄寬",
     "Resolve Conflicts": "解決衝突",
+    "Offline models to remove ({{total}})": "將移除的下線模型 ({{total}})",
+    "Missing routes to restore ({{total}})": "將修復的模型路由 ({{total}})",
     "Resolve conflicts before syncing.": "請先解決衝突再同步。",
     "Resolve the conflict on the Installed tab, then install again.": "請先在「已安裝」頁解決衝突，再重新安裝。",
     "Resource Configuration": "資源設定",

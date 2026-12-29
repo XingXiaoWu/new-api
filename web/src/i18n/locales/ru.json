@@ -5681,6 +5681,8 @@
     "Resetting...": "Сброс...",
     "Resize column": "Изменить ширину столбца",
     "Resolve Conflicts": "Разрешить конфликты",
+    "Offline models to remove ({{total}})": "К удалению: недоступные модели ({{total}})",
+    "Missing routes to restore ({{total}})": "Маршруты для восстановления ({{total}})",
     "Resolve conflicts before syncing.": "Устраните конфликты перед синхронизацией.",
     "Resolve the conflict on the Installed tab, then install again.": "Устраните конфликт на вкладке «Установленные», затем установите снова.",
     "Resource Configuration": "Конфигурация ресурсов",

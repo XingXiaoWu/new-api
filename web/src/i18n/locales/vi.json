@@ -5681,6 +5681,8 @@
     "Resetting...": "Đang đặt lại...",
     "Resize column": "Thay đổi kích thước cột",
     "Resolve Conflicts": "Giải quyết Xung đột",
+    "Offline models to remove ({{total}})": "Mô hình ngừng hoạt động sẽ bị xóa ({{total}})",
+    "Missing routes to restore ({{total}})": "Tuyến cần khôi phục ({{total}})",
     "Resolve conflicts before syncing.": "Hãy giải quyết xung đột trước khi đồng bộ.",
     "Resolve the conflict on the Installed tab, then install again.": "Hãy xử lý xung đột ở thẻ Đã cài đặt, rồi cài đặt lại.",
     "Resource Configuration": "Cấu hình tài nguyên",

@@ -5681,6 +5681,8 @@
     "Resetting...": "重置中...",
     "Resize column": "调整列宽",
     "Resolve Conflicts": "解决冲突",
+    "Offline models to remove ({{total}})": "将剔除的下线模型 ({{total}})",
+    "Missing routes to restore ({{total}})": "将修复的模型路由 ({{total}})",
     "Resolve conflicts before syncing.": "请先解决冲突再同步。",
     "Resolve the conflict on the Installed tab, then install again.": "请先在“已安装”页解决冲突，再重新安装。",
     "Resource Configuration": "资源配置",

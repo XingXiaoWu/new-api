@@ -168,6 +168,8 @@ export async function getTaskPluginOptions(): Promise<TaskPluginOption[]> {
 }
 
 const modelSyncResult = z.object({
+  removed: z.array(z.string()).optional(),
+  repaired: z.array(z.string()).optional(),
   version: z.string().regex(/\S/),
   items: z.array(
     z.object({

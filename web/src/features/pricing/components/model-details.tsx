@@ -39,6 +39,7 @@ import { sideDrawerContentClassName } from '@/components/drawer-layout'
 import { GroupBadge } from '@/components/group-badge'
 import { PublicLayout } from '@/components/layout'
 import { Button } from '@/components/ui/button'
+import { Markdown } from '@/components/ui/markdown'
 import {
   Sheet,
   SheetContent,
@@ -630,11 +631,16 @@ function ModelHeader(props: { model: PricingModel }) {
         <span className='text-muted-foreground/30'>·</span>
         <ModelBillingModeBadge model={model} />
       </div>
-      {description && (
-        <p className='text-muted-foreground mt-2 text-sm leading-relaxed'>
-          {description}
-        </p>
-      )}
+      {description &&
+        (/^\*\*[^\n]+\*\*\r?\n\r?\n/.test(description) ? (
+          <Markdown className='mt-2 min-w-0 text-sm leading-relaxed [&_table]:my-2 [&_td]:py-1 [&_th]:py-1'>
+            {description}
+          </Markdown>
+        ) : (
+          <p className='text-muted-foreground mt-2 text-sm leading-relaxed'>
+            {description}
+          </p>
+        ))}
       <ModelRemark remark={model.remark} />
     </header>
   )

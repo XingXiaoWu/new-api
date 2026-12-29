@@ -5681,6 +5681,8 @@
     "Resetting...": "Resetting...",
     "Resize column": "Resize column",
     "Resolve Conflicts": "Resolve Conflicts",
+    "Offline models to remove ({{total}})": "Offline models to remove ({{total}})",
+    "Missing routes to restore ({{total}})": "Missing routes to restore ({{total}})",
     "Resolve conflicts before syncing.": "Resolve conflicts before syncing.",
     "Resolve the conflict on the Installed tab, then install again.": "Resolve the conflict on the Installed tab, then install again.",
     "Resource Configuration": "Resource Configuration",

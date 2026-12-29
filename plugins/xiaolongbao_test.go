@@ -709,7 +709,11 @@ func TestXiaolongbaoModelSync(t *testing.T) {
 		aliases[alias] = row["upstream_id"].(string)
 		descriptions[alias] = row["description"].(string)
 		assert.Equal(t, `tier("request", u("quote_credits") * 0.12 / 7.3)`, row["billing_expr"])
-		assert.Contains(t, descriptions[alias], "上游 10 积分 = 1 元；本站加价 20%，每积分 0.12 元")
+		assert.Contains(t, descriptions[alias], "**本站价格**\n\n")
+		assert.Contains(t, descriptions[alias], "\n\n**生成参数**\n\n")
+		for _, hidden := range []string{"上游", "成本", "加价", "积分", "满血·按次", "Seedream", "支持参考图", "优选", aliases[alias]} {
+			assert.NotContains(t, descriptions[alias], hidden)
+		}
 	}
 	assert.Equal(t, map[string]string{
 		"次-sd2.6-满血-1":         "671e7cca-513f-4cd4-afe3-bec4c8821699",
@@ -719,11 +723,11 @@ func TestXiaolongbaoModelSync(t *testing.T) {
 		"次-gpt-image-2.6-图片-1": "bd71a54c-f055-4713-ab29-79b5bedffea3",
 	}, aliases)
 	for alias, want := range map[string][]string{
-		"次-sd2.6-满血-1":         {"满血·按次·性价比", "画幅 16:9", "720p 5、10秒总价：上游 52 积分/次（成本 5.20 元），本站 6.24 元/次"},
-		"次-seedream-5.5-图片-1":  {"支持参考图", "1024x1024", "参考图上限 2", "本站 0.036 元/次"},
-		"次-gpt-image-2.6-图片-1": {"4k：上游 0.5 积分/次", "hd：上游 0.1 积分/次", "本站 0.012 元/次"},
-		"秒-kling-标准-1":         {"480p 时长费：上游 1.76 积分/秒", "本站 0.2112 元/秒", "视频时长另计", "max_seconds=10", "5秒总价：上游 8.8 积分/次"},
-		"秒-muse-标准-1":          {"优选", "基础费：上游 5 积分/次", "时长费：上游 0.5 积分/秒", "5秒总价：上游 7.5 积分/次", "本站 0.90 元/次"},
+		"次-sd2.6-满血-1":         {"画幅：16:9", "| 720p | 5、10 | 6.24 |"},
+		"次-seedream-5.5-图片-1":  {"参考图生成", "1024x1024", "参考图上限：2", "0.036 元/次"},
+		"次-gpt-image-2.6-图片-1": {"| 4k | 0.06 |", "| hd | 0.012 |"},
+		"秒-kling-标准-1":         {"0.2112 元/秒", "视频时长另计", "最长10 秒", "| 480p | 5 | 1.056 |"},
+		"秒-muse-标准-1":          {"0.60 元/次 + 0.06 元/秒", "| 720p | 5 | 0.90 |"},
 	} {
 		for _, s := range want {
 			assert.Contains(t, descriptions[alias], s)
@@ -772,7 +776,7 @@ func TestXiaolongbaoModelSyncLargeCatalog(t *testing.T) {
 	for i := range 40 {
 		assert.Equal(t, fmt.Sprintf("次-same-图片-%d", i+1), items[i].(map[string]any)["alias"])
 	}
-	assert.Contains(t, items[42].(map[string]any)["description"], "5=52/6.24；6=54/6.48；7=56/6.72；8=58/6.96")
+	assert.Contains(t, items[42].(map[string]any)["description"], "| 720p | 5 | 6.24 |\n| 720p | 6 | 6.48 |\n| 720p | 7 | 6.72 |\n| 720p | 8 | 6.96 |")
 }
 
 func TestXiaolongbaoModelSyncRejectsIncompleteBatch(t *testing.T) {
@@ -857,4 +861,32 @@ func TestXiaolongbaoModelSyncRejectsIncompleteBatch(t *testing.T) {
 			assert.Nil(t, result)
 		})
 	}
+}
+
+func TestXiaolongbaoSyncFullAndMixedCatalogs(t *testing.T) {
+	plugin := newXiaolongbaoPlugin(t)
+	var catalog xlbSyncCatalog
+	require.NoError(t, common.Unmarshal([]byte(xlbSyncFixture), &catalog))
+	call := func(ctx map[string]any) map[string]any {
+		return callXiaolongbao(t, plugin, []string{"modelSync"}, ctx)
+	}
+	want := call(xlbSyncInputs(t, plugin, catalog))["items"]
+	lists := []any{}
+	for _, kind := range []string{"image", "video"} {
+		lists = append(lists, map[string]any{"status": 200, "body": map[string]any{"data": catalog[kind]}})
+	}
+	stage := map[string]any{"stage": "details", "lists": lists}
+	plan := call(stage)
+	require.Empty(t, plan["requests"])
+	require.EqualValues(t, 5, plan["item_count"])
+	input := map[string]any{"stage": "compile", "lists": lists, "previous": map[string]any{}, "details": []any{}}
+	require.Equal(t, want, call(input)["items"])
+	original := catalog["video"][0]
+	catalog["video"][0] = map[string]any{"id": original["id"], "type": "video"}
+	require.Equal(t, []any{map[string]any{"path": "/v1/models/" + original["id"].(string)}}, call(stage)["requests"])
+	input["details"] = []any{map[string]any{"status": 200, "body": original}}
+	require.Equal(t, want, call(input)["items"])
+	input["reserved"] = []string{"次-sd2.6-满血-1"}
+	got := call(input)["items"].([]any)
+	require.Equal(t, "次-sd2.6-满血-2", got[2].(map[string]any)["alias"])
 }
