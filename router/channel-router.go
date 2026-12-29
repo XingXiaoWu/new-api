@@ -41,6 +41,9 @@ func registerChannelRoutes(apiRouter *gin.RouterGroup) {
 	channelRoute := apiRouter.Group("/channel")
 	channelRoute.Use(middleware.AdminAuth())
 
+	channelRoute.POST("/:id/model_sync/preview", middleware.RootAuth(), middleware.CriticalRateLimit(), middleware.DisableCache(), controller.PreviewChannelModelSync)
+	channelRoute.POST("/:id/model_sync/apply", middleware.RootAuth(), middleware.CriticalRateLimit(), middleware.DisableCache(), controller.ApplyChannelModelSync)
+
 	channelRoute.POST("/:id/key",
 		middleware.RootAuth(),
 		middleware.CriticalRateLimit(),

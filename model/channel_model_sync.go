@@ -1,0 +1,361 @@
+package model
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"gorm.io/gorm"
+)
+
+// Only the sync transaction can create these bindings. Unlike plugin::model
+// prices, they confer no price on another channel using the same plugin.
+// Alias ownership is exclusive because metadata is global by model name.
+type ChannelModelBinding struct {
+	Alias           string `gorm:"size:128;primaryKey"`
+	ChannelID       int    `gorm:"not null;index"`
+	PluginKey       string `gorm:"size:128;not null"`
+	UpstreamID      string `gorm:"size:255;not null"`
+	BillingExpr     string `gorm:"type:text;not null"`
+	MetaID          int    `gorm:"not null"`
+	UsageHash       string `gorm:"size:64;not null"`
+	DescriptionHash string `gorm:"size:64;not null"`
+}
+
+type ModelSyncItem struct {
+	Alias       string `json:"alias"`
+	UpstreamID  string `json:"upstream_id"`
+	BillingExpr string `json:"billing_expr"`
+	Description string `json:"description"`
+}
+
+type ModelSyncPreview struct {
+	Version   string          `json:"version"`
+	Items     []ModelSyncItem `json:"items"`
+	Conflicts []string        `json:"conflicts"`
+}
+
+type ChannelModelSync struct {
+	channel    *Channel
+	plugin     *jsplugin.LoadedPlugin
+	generation uint64
+	bindings   []ChannelModelBinding
+	Items      []ModelSyncItem
+}
+
+func SupportsModelSync(ctx context.Context, p *jsplugin.LoadedPlugin) bool {
+	if p == nil || !p.Meta.HasTaskPart() || p.Engine == nil || !p.Engine.HasExport("modelSync") {
+		return false
+	}
+	ok, err := p.Engine.HasCallablePath(ctx, "modelSync")
+	return ok && err == nil
+}
+
+// Include units and field types, not localized labels. A hot reload must not
+// silently reinterpret a previously confirmed price.
+func usageHash(plugin *jsplugin.LoadedPlugin, upstream, alias string) string {
+	schema, _ := plugin.Meta.UsageForModels(upstream, alias)
+	fields := make(map[string]jsplugin.UsageFieldSchema, len(schema))
+	for k, v := range schema {
+		fields[k] = jsplugin.UsageFieldSchema{Type: v.Type, Unit: v.Unit, Enum: v.Enum}
+	}
+	raw, _ := common.Marshal(fields)
+	return descriptionHash(string(raw))
+}
+
+func (b ChannelModelBinding) matches(plugin *jsplugin.LoadedPlugin, upstream string) bool {
+	if b.PluginKey != plugin.Meta.Key || b.UpstreamID != upstream || b.UsageHash != usageHash(plugin, upstream, b.Alias) {
+		return false
+	}
+	schema, _ := plugin.Meta.UsageForModels(upstream, b.Alias)
+	return billing_setting.TaskExprCompatible(b.BillingExpr, schema)
+}
+
+// ResolveChannelModelExpr checks the actual route on each attempt, never the
+// alias-only display cache. A changed mapping cannot inherit the old price.
+func ResolveChannelModelExpr(ctx context.Context, channelID int, plugin *jsplugin.LoadedPlugin, alias, upstream string) (string, error) {
+	if plugin == nil || plugin.Engine == nil || !plugin.Engine.HasExport("modelSync") {
+		return "", nil
+	}
+	var b ChannelModelBinding
+	result := DB.WithContext(ctx).Where("channel_id = ? AND alias = ?", channelID, alias).Limit(1).Find(&b)
+	if result.Error != nil || result.RowsAffected == 0 {
+		return "", result.Error
+	}
+	if b.Alias != alias || !SupportsModelSync(ctx, plugin) || !b.matches(plugin, upstream) {
+		return "", errors.New("channel model binding changed")
+	}
+	return b.BillingExpr, nil
+}
+
+func NewChannelModelSync(ctx context.Context, ch *Channel, p *jsplugin.LoadedPlugin) (*ChannelModelSync, error) {
+	plan := &ChannelModelSync{channel: ch, plugin: p, generation: jsplugin.DefaultRegistry.Generation().Number}
+	err := DB.WithContext(ctx).Where("channel_id = ?", ch.Id).Order("alias").Find(&plan.bindings).Error
+	return plan, err
+}
+
+// Never infer ownership from a manually entered mapping, even an exact match.
+func (p *ChannelModelSync) Previous() map[string]string {
+	previous := make(map[string]string)
+	for _, b := range p.bindings {
+		if b.PluginKey == p.plugin.Meta.Key {
+			previous[b.UpstreamID] = b.Alias
+		}
+	}
+	return previous
+}
+
+func (p *ChannelModelSync) version(ch *Channel, bindings []ChannelModelBinding) (string, error) {
+	data, err := common.Marshal([]any{ch.Id, ch.Type, ch.Status, ch.Setting, ch.BaseURL, ch.Key, ch.Models, ch.ModelMapping, ch.Group, ch.ChannelInfo.IsMultiKey, ch.ChannelInfo.MultiKeyStatusList, p.plugin.Meta.Key, p.plugin.Meta.Version, p.generation, bindings, p.Items})
+	if err != nil {
+		return "", err
+	}
+	return common.GenerateHMACWithKey([]byte(common.SessionSecret), string(data)), nil
+}
+
+func (p *ChannelModelSync) current() bool {
+	g := jsplugin.DefaultRegistry.Generation()
+	plugin, ok := g.Get(p.plugin.Meta.Key)
+	return ok && g.Number == p.generation && plugin == p.plugin
+}
+
+// Reconcile rechecks the exact inputs used before the network reads. An empty
+// version is strictly read-only; apply recompiles rather than accepting a draft.
+func (p *ChannelModelSync) Reconcile(ctx context.Context, version string) (*ModelSyncPreview, error) {
+	slices.SortFunc(p.Items, func(a, b ModelSyncItem) int { return strings.Compare(a.UpstreamID, b.UpstreamID) })
+	expected, err := p.version(p.channel, p.bindings)
+	apply := version != ""
+	if err != nil || len(p.Items) == 0 || !p.current() || apply && version != expected {
+		return nil, ErrMetadataSyncConflict
+	}
+	preview := &ModelSyncPreview{Version: expected, Items: p.Items, Conflicts: []string{}}
+	changed := false
+	if apply {
+		metadataMutationMu.Lock()
+		defer metadataMutationMu.Unlock()
+		modelPricingMutationMu.Lock()
+		defer modelPricingMutationMu.Unlock()
+	}
+	err = DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		read := func() *gorm.DB { return tx }
+		if apply {
+			if err := lockMetadataMutation(tx); err != nil {
+				return err
+			}
+			read = func() *gorm.DB { return lockForUpdate(tx) }
+		}
+		var channels []Channel
+		if err := read().Select("id", "models", "model_mapping").Order("id").Find(&channels).Error; err != nil {
+			return err
+		}
+		var ch Channel
+		if err := read().First(&ch, p.channel.Id).Error; err != nil {
+			return err
+		}
+		var bindings []ChannelModelBinding
+		if err := read().Order("alias").Find(&bindings).Error; err != nil {
+			return err
+		}
+		local := make([]ChannelModelBinding, 0)
+		for _, b := range bindings {
+			if b.ChannelID == ch.Id {
+				local = append(local, b)
+			}
+		}
+		if actual, err := p.version(&ch, local); err != nil || actual != expected {
+			return ErrMetadataSyncConflict
+		}
+		var metadata []Model
+		if err := read().Select("id", "model_name", "name_rule", "description", "sync_official").Find(&metadata).Error; err != nil {
+			return err
+		}
+		prices, _, duplicates, err := readModelPricingMaps(read())
+		if err != nil {
+			return err
+		}
+		if len(duplicates) > 0 {
+			preview.Conflicts = append(preview.Conflicts, "Duplicate pricing settings")
+		}
+		mapping, owned := p.checkConflicts(preview, channels, bindings, metadata, prices)
+		if !p.current() {
+			return ErrMetadataSyncConflict
+		}
+		if !apply {
+			return nil
+		}
+		if len(preview.Conflicts) > 0 {
+			return ErrMetadataSyncConflict
+		}
+		changed, err = p.write(tx, &ch, mapping, owned)
+		if err != nil {
+			return err
+		}
+		if !p.current() {
+			return ErrMetadataSyncConflict
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if changed {
+		InitChannelCache()
+	}
+	return preview, nil
+}
+
+func descriptionHash(text string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(text))) }
+
+func (p *ChannelModelSync) checkConflicts(preview *ModelSyncPreview, channels []Channel, bindings []ChannelModelBinding, metadata []Model, prices map[string]map[string]any) (map[string]string, map[string]ChannelModelBinding) {
+	conflict := func(alias, reason string) { preview.Conflicts = append(preview.Conflicts, alias+": "+reason) }
+	owned := make(map[string]ChannelModelBinding)
+	reserved := make(map[string]bool)
+	for _, b := range bindings {
+		if b.ChannelID == p.channel.Id && b.PluginKey == p.plugin.Meta.Key {
+			owned[b.Alias] = b
+			continue
+		}
+		if b.ChannelID == p.channel.Id {
+			conflict(b.Alias, "Plugin binding changed")
+		}
+		reserved[strings.ToLower(b.Alias)] = true
+	}
+	var mapping map[string]string
+	for _, ch := range channels {
+		local := ch.Id == p.channel.Id
+		entries := make(map[string]string)
+		if raw := ch.GetModelMapping(); raw != "" && (common.UnmarshalJsonStr(raw, &entries) != nil || entries == nil) {
+			conflict(fmt.Sprint(ch.Id), "Invalid channel mapping")
+			continue
+		}
+		if local {
+			mapping = entries
+		}
+		for _, name := range ch.GetModels() {
+			if _, confirmed := owned[name]; !local || !confirmed {
+				reserved[strings.ToLower(strings.TrimSpace(name))] = true
+			}
+		}
+		for alias, target := range entries {
+			if b, ok := owned[alias]; local && ok && b.UpstreamID == target {
+				continue
+			}
+			reserved[strings.ToLower(alias)] = true
+			reserved[strings.ToLower(target)] = true
+		}
+	}
+	candidates := make(map[string]string)
+	for _, item := range p.Items {
+		name := item.Alias
+		candidates[name] = item.UpstreamID
+		b, confirmed := owned[name]
+		if _, chain := mapping[item.UpstreamID]; reserved[strings.ToLower(name)] || chain {
+			conflict(name, "Channel model or mapping already in use")
+		}
+		for alias, id := range mapping {
+			if id == item.UpstreamID && alias != name {
+				conflict(name, "Upstream already mapped")
+				break
+			}
+		}
+		if confirmed && !b.matches(p.plugin, item.UpstreamID) {
+			conflict(name, "Confirmed upstream or usage schema changed")
+		}
+		if confirmed && (mapping[name] != b.UpstreamID || !slices.Contains(p.channel.GetModels(), name)) {
+			conflict(name, "Confirmed channel mapping changed")
+		}
+		match := false
+		for _, meta := range metadata {
+			if !meta.MatchesName(name) && !strings.EqualFold(meta.ModelName, name) {
+				continue
+			}
+			if !confirmed || meta.Id != b.MetaID || meta.ModelName != name || meta.NameRule != NameRuleExact || meta.SyncOfficial != 0 || descriptionHash(meta.Description) != b.DescriptionHash {
+				conflict(name, "Existing or modified metadata")
+				continue
+			}
+			match = true
+		}
+		if confirmed && !match {
+			conflict(name, "Confirmed metadata missing or changed")
+		}
+		_, _, expr := billing_setting.ResolveTaskBillingExpr(p.plugin.Meta.Key, name, item.UpstreamID)
+		_, price := ratio_setting.GetModelPrice(name, false)
+		if expr || price || ratio_setting.HasConfiguredModelRatio(name) || len(modelPricingValues(prices, name)) != 0 || len(modelPricingValues(prices, ratio_setting.RoutingMatchModelName(name))) != 0 {
+			conflict(name, "Existing price configuration")
+		}
+	}
+	for _, b := range p.bindings {
+		if candidates[b.Alias] != b.UpstreamID {
+			conflict(b.Alias, "Confirmed model missing or renamed")
+		}
+	}
+	return mapping, owned
+}
+
+func (p *ChannelModelSync) write(tx *gorm.DB, ch *Channel, mapping map[string]string, owned map[string]ChannelModelBinding) (bool, error) {
+	now := common.GetTimestamp()
+	changed, added := false, false
+	for _, item := range p.Items {
+		hash := descriptionHash(item.Description)
+		if old, ok := owned[item.Alias]; ok {
+			if old.DescriptionHash == hash && old.BillingExpr == item.BillingExpr {
+				continue
+			}
+			if old.DescriptionHash != hash {
+				if err := tx.Model(&Model{}).Where("id = ?", old.MetaID).Updates(map[string]any{"description": item.Description, "updated_time": now}).Error; err != nil {
+					return false, err
+				}
+			}
+			if err := tx.Model(&old).Updates(map[string]any{"description_hash": hash, "billing_expr": item.BillingExpr}).Error; err != nil {
+				return false, err
+			}
+			changed = true
+			continue
+		}
+		meta := Model{ModelName: item.Alias, Description: item.Description, CreatedTime: now, UpdatedTime: now, Status: 1}
+		if err := tx.Create(&meta).Error; err != nil {
+			return false, err
+		}
+		// GORM's default is 1; these rows must never opt into official sync.
+		if err := tx.Model(&meta).Update("sync_official", 0).Error; err != nil {
+			return false, err
+		}
+		binding := ChannelModelBinding{ChannelID: ch.Id, PluginKey: p.plugin.Meta.Key, Alias: item.Alias, UpstreamID: item.UpstreamID, BillingExpr: item.BillingExpr, MetaID: meta.Id, DescriptionHash: hash, UsageHash: usageHash(p.plugin, item.UpstreamID, item.Alias)}
+		if err := tx.Create(&binding).Error; err != nil {
+			return false, err
+		}
+		mapping[item.Alias] = item.UpstreamID
+		if ch.Models != "" && !strings.HasSuffix(ch.Models, ",") {
+			ch.Models += ","
+		}
+		ch.Models += item.Alias
+		changed, added = true, true
+	}
+	if added {
+		raw, err := common.Marshal(mapping)
+		if err != nil || len(raw) > 65535 || len(ch.Models) > 65535 {
+			return false, ErrMetadataSyncConflict
+		}
+		if err := tx.Model(ch).Updates(map[string]any{"models": ch.Models, "model_mapping": string(raw)}).Error; err != nil {
+			return false, err
+		}
+		if err := ch.UpdateAbilities(tx); err != nil {
+			return false, err
+		}
+	}
+	if changed {
+		for _, topic := range []string{SyncTopicChannels, SyncTopicModels} {
+			if err := bumpSyncTopic(tx, topic); err != nil {
+				return false, err
+			}
+		}
+	}
+	return changed, nil
+}

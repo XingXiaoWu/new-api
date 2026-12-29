@@ -1024,6 +1024,7 @@ func GetTaskPluginOptions(c *gin.Context) {
 				"usageProfiles":   meta.UsageProfiles,
 				"configSchema":    meta.ConfigSchema,
 				"task":            parts.Task,
+				"modelSync":       parts.Task && model.SupportsModelSync(c.Request.Context(), loaded),
 				"provider":        parts.Provider,
 				"transform":       parts.Transform,
 				"transform_hooks": parts.TransformHooks,
