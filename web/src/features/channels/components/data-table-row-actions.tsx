@@ -32,6 +32,7 @@ import {
   Key,
   Trash2,
   RefreshCw,
+  ArrowLeftRight,
   Loader2,
 } from 'lucide-react'
 import { useContext, useState } from 'react'
@@ -57,11 +58,14 @@ import {
   ADMIN_PERMISSION_RESOURCES,
   hasPermission,
 } from '@/lib/admin-permissions'
+import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
+import { CHANNEL_TYPE_TASK_PLUGIN } from '../constants'
 import {
   useChannelBalanceQueryable,
   useChannelModelFetchable,
+  useTaskPluginOption,
 } from '../hooks/use-task-plugin-option'
 import {
   channelsQueryKeys,
@@ -70,6 +74,7 @@ import {
   handleToggleChannelStatus,
   isChannelEnabled,
   isMultiKeyChannel,
+  parseChannelSettings,
 } from '../lib'
 import type { Channel } from '../types'
 import { ChannelRowActionsLayoutContext } from './channel-row-actions-context'
@@ -88,6 +93,13 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const { setOpen, setCurrentRow, upstream } = useChannels()
   const queryClient = useQueryClient()
   const currentUser = useAuthStore((s) => s.auth.user)
+  const canSync =
+    currentUser?.role === ROLE.SUPER_ADMIN &&
+    channel.type === CHANNEL_TYPE_TASK_PLUGIN &&
+    channel.id > 0
+  const plugin = useTaskPluginOption(
+    canSync ? parseChannelSettings(channel.setting)?.task_plugin_key : undefined
+  )
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
   const [isTesting, setIsTesting] = useState(false)
   const [isTogglingStatus, setIsTogglingStatus] = useState(false)
@@ -302,6 +314,20 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
               <Download size={16} />
             </DropdownMenuShortcut>
           </DropdownMenuItem>
+
+          {canSync && plugin?.modelSync === true && (
+            <DropdownMenuItem
+              onClick={() => {
+                setCurrentRow(channel)
+                setOpen('model-sync')
+              }}
+            >
+              {t('Sync Upstream Models')}
+              <DropdownMenuShortcut>
+                <ArrowLeftRight size={16} />
+              </DropdownMenuShortcut>
+            </DropdownMenuItem>
+          )}
 
           {/* Detect Upstream Updates (only for fetchable channel types) */}
           {modelFetchable && (
