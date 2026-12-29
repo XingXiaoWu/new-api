@@ -137,7 +137,7 @@ func newRelayHarness(t *testing.T) *relayHarness {
 	setupRelayRouterTestDB(t)
 	require.NoError(t, i18n.Init())
 	ratio_setting.InitRatioSettings()
-	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Log{}, &model.Option{}, &model.Task{}, &model.QuotaData{},
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.ChannelModelBinding{}, &model.SystemTask{}, &model.Log{}, &model.Option{}, &model.Task{}, &model.QuotaData{},
 		&model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}, &model.UserAccessToken{}))
 	previousMemory, previousLog, previousBatch, previousTimeout := common.MemoryCacheEnabled, common.LogConsumeEnabled, common.BatchUpdateEnabled, constant.StreamingTimeout
 	common.MemoryCacheEnabled, common.LogConsumeEnabled, common.BatchUpdateEnabled, constant.StreamingTimeout = true, true, false, 30
@@ -2394,6 +2394,8 @@ func TestXiaolongbaoGateway(t *testing.T) {
 			fmt.Fprint(w, `{"id":"upstream-id","stage":"requires_review","status":"queued"}`)
 		case "/v1/tasks/upstream-id":
 			fmt.Fprint(w, `{"status":"completed","stage":"requires_review","seconds":5,"credits":12345}`)
+		case "/v1/videos/upstream-id/download-url":
+			w.WriteHeader(http.StatusNotFound) // Exercise the content fallback.
 		case "/v1/videos/upstream-id/content":
 			w.Header().Set("Content-Type", "video/mp4")
 			fmt.Fprint(w, "movie")
@@ -2456,7 +2458,7 @@ func TestXiaolongbaoGateway(t *testing.T) {
 			assert.Equal(t, "movie", string(data))
 		}
 	}
-	require.Len(t, h.upstream.captured(), 8)
+	require.Len(t, h.upstream.captured(), 9)
 
 	other := model.User{Username: "other-owner", AffCode: "other", Status: common.UserStatusEnabled, Group: "default", Quota: 10000}
 	require.NoError(t, model.DB.Create(&other).Error)
@@ -2474,14 +2476,14 @@ func TestXiaolongbaoGateway(t *testing.T) {
 		}
 		assert.Equal(t, want, resp.StatusCode, path)
 	}
-	require.Len(t, h.upstream.captured(), 8)
+	require.Len(t, h.upstream.captured(), 9)
 
 	rejectLast.Store(true)
 	out = h.send(t, "/v1/videos", mw.FormDataContentType(), buf.String())
 	rejectLast.Store(false)
 	assert.Equal(t, http.StatusBadGateway, out.status, out.body)
 	assert.Zero(t, out.quota)
-	failed := h.upstream.captured()[8:]
+	failed := h.upstream.captured()[9:]
 	require.Len(t, failed, 5)
 	assert.Equal(t, gif, failed[4].Body)
 	assert.Empty(t, requestsTo(failed, "/v1/videos"))
