@@ -6,10 +6,11 @@ export const meta = {
   name: "Xiaolongbao",
   icon: "image",
   description: {
-    en: "Xiaolongbao asynchronous image and video generation",
-    zh: "小笼包异步图片与视频生成",
+    en: "Waibibabu asynchronous image and video generation",
+    zh: "歪比巴卜异步图片与视频生成",
   },
-  version: "1.6.0",
+  version: "1.8.4",
+  artifactRedirectHosts: ["xiaolongbao.ltd"],
   requiredCapabilities: ["binary-uploads@1", "managed-polling@1", "admin-lookup@1"],
   author: { name: "QuantumNous" },
   fetchMode: "per_task",
@@ -102,7 +103,7 @@ function normalizeAssetIds(value) {
 
 function rejectUnsupported(body, keys, kind) {
   for (const key of keys) {
-    if (body[key] !== undefined && body[key] !== null && body[key] !== "") throw new Error(key + " is not supported by Xiaolongbao " + kind + " API");
+    if (body[key] !== undefined && body[key] !== null && body[key] !== "") throw new Error(key + " is not supported by Waibibabu " + kind + " API");
   }
 }
 
@@ -162,7 +163,7 @@ function normalizeImageBody(body, model, files) {
     ],
     "image"
   );
-  if (body.n !== undefined && numberValue(body.n, "n", 1, 128) !== 1) throw new Error("n must be 1; Xiaolongbao does not support image batches");
+  if (body.n !== undefined && numberValue(body.n, "n", 1, 128) !== 1) throw new Error("n must be 1; Waibibabu does not support image batches");
   const prompt = trimmed(body.prompt);
   if (!prompt) throw new Error("prompt is required");
   const assets = normalizeAssetIds(body.asset_ids);
@@ -232,30 +233,7 @@ function decodeGeneration(ctx, kind) {
 
 const modelUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function catalogAddress(ctx) {
-  return ctx.baseUrl.split(/[?#]/)[0].replace(/\/\/[^/]*@/, "//") + "/v1/models";
-}
-
-function catalogAuthError(ctx, response) {
-  const headers = response.headers || {};
-  const key = Object.keys(headers).find((name) => name.toLowerCase() === "x-request-id");
-  const requestId = key && trimmed(headers[key]);
-  let message = "Xiaolongbao " + catalogAddress(ctx) + ": HTTP 401; check the service address and Bearer API key";
-  if (requestId && /^[\w.:-]{1,128}$/.test(requestId)) message += "; x-request-id: " + requestId;
-  // Never echo the upstream error message or the request headers.
-  let body = response.body;
-  if (typeof body === "string") {
-    try {
-      body = JSON.parse(body);
-    } catch {
-      return message;
-    }
-  }
-  const code = body && (body.code || (body.error && body.error.code));
-  return code === "INVALID_API_KEY" ? message + "; INVALID_API_KEY" : message;
-}
-
-function modelCatalog(page, kind, prefix = "小笼包[模型列表] ") {
+function modelCatalog(page, kind, prefix = "歪比巴卜[模型列表] ") {
   if (!page || !Array.isArray(page.data) || page.error) throw new Error(prefix + "缺少有效的 data 列表，请检查渠道地址。");
   const models = [];
   const seen = new Set();
@@ -294,11 +272,18 @@ function modelAliases(models) {
 }
 
 export function convertResponse(ctx, response) {
-  if (response.status === 401) return { error: { status: 401, message: catalogAuthError(ctx, response) } };
+  if (response.status === 401) return { error: { status: 401, message: "歪比巴卜模型服务鉴权失败（HTTP 401），请联系管理员检查渠道配置。" } };
   if (response.status < 200 || response.status >= 300) {
-    throw new Error("Xiaolongbao model list request failed with HTTP " + response.status);
+    throw new Error("歪比巴卜模型列表请求失败，HTTP " + response.status);
   }
-  const page = typeof response.body === "string" ? JSON.parse(response.body) : response.body;
+  let page = response.body;
+  if (typeof page === "string") {
+    try {
+      page = JSON.parse(page);
+    } catch {
+      throw new Error("歪比巴卜模型列表响应格式无效，请联系管理员。");
+    }
+  }
   const models = new Map((ctx.state?.data || []).map((item) => [item.id, item]));
   for (const { id, group } of modelCatalog(page, ctx.state ? "video" : "image")) {
     const model = models.get(id) || { id, object: "model" };
@@ -615,7 +600,7 @@ function selectMode(modes, requested, kind) {
 }
 
 function unsupportedMode(prefix, requested, modes) {
-  const safeID = (id) => typeof id === "string" && /^[a-zA-Z0-9_-]{1,48}$/.test(id);
+  const safeID = (id) => typeof id === "string" && /^[a-zA-Z0-9_-]{1,48}$/.test(id) && !/xiaolongbao/i.test(id);
   const ids = [...new Set(modes.map(modeID).filter(safeID))];
   const available = ids.join(", ").slice(0, 160) || "未提供有效模式 ID";
   return new Error(prefix + "模型不支持当前 mode=" + (safeID(requested) ? requested : "无效值") + "，可用模式：" + available + "。请核对生成模式或更换模型。");
@@ -623,7 +608,7 @@ function unsupportedMode(prefix, requested, modes) {
 
 function resolveModelID(checks, model, kind, mode) {
   const page = lookup(checks, "模型列表", "/v1/models?type=" + kind);
-  const prefix = "小笼包[模型列表] 任务未提交：";
+  const prefix = "歪比巴卜[模型列表] 任务未提交：";
   const catalog = modelCatalog(page, kind, prefix);
   if (!catalog.length) throw new Error(prefix + "没有可用的 " + kind + " 模型，请检查渠道权限和模型类型。");
   let chosen = catalog.find((item) => item.id === model);
@@ -637,40 +622,78 @@ function resolveModelID(checks, model, kind, mode) {
   return chosen.id;
 }
 
+// Console output is routed to the gateway debug log. Never log request data,
+// credential-derived cache keys, URLs, response bodies or raw exceptions.
+const runtimeTag = Math.random().toString(36).slice(2, 10);
+let preflightSequence = 0;
+
+function logPreflight(checks, fields) {
+  try {
+    console.log("xlb_preflight trace=" + checks.trace + " " + fields + " fetch_ms=" + checks.fetchMs + " total_ms=" + (Date.now() - checks.started));
+  } catch {
+    // Diagnostics must not change submission or retry behavior.
+  }
+}
+
 // Only return known diagnostics. A raw fetch error may contain private hosts or credentials.
 function lookupFailure(error) {
   const message = String(error.message || error).replace(/^utils\.fetch to \S+ failed: /, "");
-  if (/ran past|used up their/i.test(message)) return { hint: "预查累计超时，请检查上游响应速度和渠道代理。" };
-  if (/no such host|name resolution/i.test(message)) return { hint: "DNS 解析失败，请检查渠道地址和服务器 DNS。" };
-  if (/x509|certificate/i.test(message)) return { hint: "TLS 证书校验失败，请检查渠道域名、证书链和服务器时间。" };
-  if (/TLS handshake timeout/i.test(message)) return { transient: "TLS 握手超时" };
-  if (/\btimeout\b|timed out|deadline exceeded/i.test(message)) return { transient: "上游请求超时" };
-  if (/connection reset|unexpected EOF|broken pipe/i.test(message)) return { transient: "上游连接中断" };
-  return { hint: "预查请求失败，请检查渠道地址、代理和 New API 的 fetch 日志。" };
+  if (/ran past|used up their/i.test(message)) {
+    const reason = /used up their/i.test(message) ? "budget_exhausted" : "budget_timeout";
+    return { reason, hint: "预查累计超时，请检查上游响应速度和渠道代理。" };
+  }
+  if (/no such host|name resolution/i.test(message)) return { reason: "dns", hint: "DNS 解析失败，请检查渠道地址和服务器 DNS。" };
+  if (/x509|certificate/i.test(message)) return { reason: "certificate", hint: "TLS 证书校验失败，请检查渠道域名、证书链和服务器时间。" };
+  if (/TLS handshake timeout/i.test(message)) return { reason: "tls_handshake_timeout", transient: "TLS 握手超时" };
+  if (/^utils\.fetch to \S+ timed out after /i.test(message)) return { reason: "fetch_timeout", transient: "上游请求超时" };
+  if (/\btimeout\b|timed out|deadline exceeded/i.test(message)) return { reason: "timeout", transient: "上游请求超时" };
+  if (/connection reset|unexpected EOF|broken pipe/i.test(message)) return { reason: "connection_interrupted", transient: "上游连接中断" };
+  return { reason: "fetch_error", hint: "预查请求失败，请检查渠道地址、代理和 New API 的 fetch 日志。" };
+}
+
+// Client-visible, per submission. Only fixed labels, generated trace and numeric metrics belong here.
+function preflightError(checks, message) {
+  const mapping = checks.direct ? "UUID" : "名称";
+  return new Error(message + "【预查 " + mapping + "；" + checks.steps.join("；") +
+    "；请求合计 " + checks.fetchMs + "ms；trace=" + checks.trace + "】");
 }
 
 function lookup(checks, stage, path) {
   const request = { method: "GET", url: checks.baseUrl + path, headers: { Authorization: "Bearer " + checks.apiKey, Accept: "application/json" } };
-  const prefix = "小笼包[" + stage + "] 任务未提交：";
+  const prefix = "歪比巴卜[" + stage + "] 任务未提交：";
   let retried = false;
   for (;;) {
+    const attempt = "stage=" + stage + " attempt=" + (retried ? 2 : 1);
+    logPreflight(checks, "event=start " + attempt);
+    const started = Date.now();
     let response, failure;
     try {
       response = utils.fetch(request);
     } catch (error) {
       failure = lookupFailure(error);
     }
+    const elapsed = Math.max(0, Date.now() - started);
+    const step = stage + (retried ? "重试" : "") + " " + elapsed + "ms ";
+    checks.fetchMs += elapsed;
+    const timing = attempt + " elapsed_ms=" + elapsed;
     if (failure) {
-      if (failure.hint) throw new Error(prefix + failure.hint);
-      if (checks.retryAvailable) {
+      checks.steps.push(step + failure.reason);
+      const retrying = !failure.hint && checks.retryAvailable;
+      logPreflight(checks, "event=failed " + timing + " reason=" + failure.reason + " retry=" + retrying);
+      if (failure.hint) throw preflightError(checks, prefix + failure.hint);
+      if (retrying) {
         checks.retryAvailable = false;
         retried = true;
         continue;
       }
       const retry = retried ? "已重试 1 次" : checks.direct ? "重试次数已用完" : "未重试，映射到模型 UUID 可预留一次重试";
-      throw new Error(prefix + failure.transient + "（" + retry + "）。请检查 New API 服务器出口网络和渠道代理。");
+      throw preflightError(checks, prefix + failure.transient + "（" + retry + "）。请检查 New API 服务器出口网络和渠道代理。");
     }
-    const { status, body } = response;
+    const { body } = response;
+    const status = Number.isInteger(response.status) && response.status >= 100 && response.status <= 599 ? response.status : "unknown";
+    const result = status !== 200 ? "http_error" : !plainObject(body) || body.error ? "invalid_body" : "response";
+    checks.steps.push(step + "HTTP " + status + (result === "invalid_body" ? " invalid_body" : ""));
+    logPreflight(checks, "event=" + result + " " + timing + " status=" + status);
     if (status !== 200) {
       const hints = {
         401: "请检查渠道密钥和服务地址",
@@ -679,10 +702,9 @@ function lookup(checks, stage, path) {
         429: "上游限流，请稍后再试",
       };
       const hint = hints[status] || (status >= 500 ? "请检查上游服务和渠道代理" : "请检查上游接口配置和请求参数");
-      const code = status === 401 && (body?.code === "INVALID_API_KEY" || body?.error?.code === "INVALID_API_KEY") ? " INVALID_API_KEY" : "";
-      throw new Error(prefix + "上游 HTTP " + status + code + "，" + hint + "。");
+      throw preflightError(checks, prefix + "HTTP " + status + "，" + hint + "。");
     }
-    if (!plainObject(body) || body.error) throw new Error(prefix + "上游未返回有效的 JSON 数据，请检查渠道地址和反向代理。");
+    if (result === "invalid_body") throw preflightError(checks, prefix + "上游未返回有效的 JSON 数据，请检查渠道地址和反向代理。");
     return plainObject(body.data) || body;
   }
 }
@@ -867,6 +889,38 @@ function validateAssets(body, files, kind, detail, spec) {
   return items.length ? { idField: "asset_ids", items } : undefined;
 }
 
+// Per pooled runtime. Keep only bounded, serialized upstream metadata and opaque keys.
+const detailCache = new Map();
+const DETAIL_TTL_MS = 5 * 60 * 1000;
+const MAX_DETAIL_ENTRIES = 64;
+const MAX_DETAIL_CHARS = 32 * 1024;
+
+function modelDetail(checks, model, kind, path) {
+  const key = utils.sha256(JSON.stringify([checks.baseUrl, checks.apiKey, kind, model]));
+  const cached = detailCache.get(key);
+  const hit = cached && Date.now() < cached.expiresAt;
+  checks.steps.push("详情缓存" + (hit ? "命中" : cached ? "过期" : "未命中"));
+  logPreflight(checks, "event=cache stage=模型详情 state=" + (hit ? "hit" : cached ? "expired" : "miss"));
+  if (hit) return JSON.parse(cached.json);
+  if (cached) detailCache.delete(key);
+  const detail = lookup(checks, "模型详情", path);
+  if (detail.id !== model || detail.type !== kind || !Array.isArray(detail.modes))
+    throw preflightError(checks, "歪比巴卜[模型详情] 任务未提交：模型类型或 ID 不匹配，请检查渠道映射及图片/视频类型。");
+  if (!detail.modes.length) {
+    logPreflight(checks, "event=cache stage=模型详情 state=empty_modes");
+    return detail;
+  }
+  const json = JSON.stringify(detail);
+  if (json.length <= MAX_DETAIL_CHARS) {
+    if (detailCache.size >= MAX_DETAIL_ENTRIES) detailCache.delete(detailCache.keys().next().value);
+    detailCache.set(key, { json, expiresAt: Date.now() + DETAIL_TTL_MS });
+    logPreflight(checks, "event=cache stage=模型详情 state=stored");
+  } else {
+    logPreflight(checks, "event=cache stage=模型详情 state=oversize");
+  }
+  return detail;
+}
+
 export function buildSubmitRequest(ctx) {
   const kind = actionKind(ctx.action);
   const body = plainObject(ctx.requestBody) || {};
@@ -875,18 +929,20 @@ export function buildSubmitRequest(ctx) {
   const normalized = kind === "image" ? normalizeImageBody(body, ctx.model, files) : normalizeVideoBody(body, ctx.model, files);
   const requested = trimmed(ctx.upstreamModel) || trimmed(ctx.model);
   if (!requested) throw new Error("model is required");
-  // Four fetches per hook: detail, quote, balance and either a catalog lookup or one retry.
+  // UUID mappings skip the catalog and allow a transient lookup retry.
   const direct = modelUUID.test(requested);
-  const checks = { baseUrl: ctx.baseUrl, apiKey: ctx.apiKey, direct, retryAvailable: direct };
+  const checks = {
+    baseUrl: ctx.baseUrl, apiKey: ctx.apiKey, direct, retryAvailable: direct,
+    trace: runtimeTag + "-" + (++preflightSequence), started: Date.now(), fetchMs: 0, steps: [],
+  };
+  logPreflight(checks, "event=begin kind=" + kind + " mapping=" + (direct ? "uuid" : "name"));
   const model = direct ? requested : resolveModelID(checks, requested, kind, normalized.mode);
   if (model === "." || model === ".." || /[\\/?#%]/.test(model)) throw new Error("Invalid model ID");
   normalized.model = model;
   const path = "/v1/models/" + encodeURIComponent(model);
-  const detail = lookup(checks, "模型详情", path);
-  if (detail.id !== model || detail.type !== kind || !Array.isArray(detail.modes))
-    throw new Error("小笼包[模型详情] 任务未提交：模型类型或 ID 不匹配，请检查渠道映射及图片/视频类型。");
+  const detail = modelDetail(checks, model, kind, path);
   const mode = selectMode(detail.modes, normalized.mode, kind);
-  if (!mode) throw unsupportedMode("小笼包[模型详情] 任务未提交：", normalized.mode, detail.modes);
+  if (!mode) throw unsupportedMode("歪比巴卜[模型详情] 任务未提交：", normalized.mode, detail.modes);
   normalized.mode = modeID(mode);
   const spec = plainObject(mode) || {};
   for (const key of ["resolution", "aspect_ratio", "size"]) {
@@ -913,10 +969,12 @@ export function buildSubmitRequest(ctx) {
   const quote = lookup(checks, "模型报价", path + "/quote?" + query);
   const credits = quote.credits_per_request;
   if (!Number.isFinite(credits) || credits <= 0 || quote.charged === true)
-    throw new Error("小笼包[模型报价] 任务未提交：上游报价无效，请核对模型、模式和规格。");
-  const balance = lookup(checks, "账户余额", "/v1/balance");
-  if (!Number.isFinite(balance.available_credits)) throw new Error("小笼包[账户余额] 任务未提交：上游未返回有效的 available_credits。");
-  if (balance.available_credits < credits) throw new Error("小笼包[账户余额] 任务未提交：上游账户积分不足，请检查渠道余额。");
+    throw preflightError(checks, "歪比巴卜[模型报价] 任务未提交：上游报价无效，请核对模型、模式和规格。");
+  // The upstream enforces its balance at submission. Keep admin balance lookups available.
+  // const balance = lookup(checks, "账户余额", "/v1/balance");
+  // if (!Number.isFinite(balance.available_credits)) throw new Error("歪比巴卜[账户余额] 任务未提交：上游未返回有效的 available_credits。");
+  // if (balance.available_credits < credits) throw new Error("歪比巴卜[账户余额] 任务未提交：上游账户积分不足，请检查渠道余额。");
+  logPreflight(checks, "event=quote_valid");
   const usageData = { quote_credits: credits, billsReference: quote.bills_reference_seconds === true };
   if (kind === "video") usageData.seconds = normalized.seconds;
   if (usageData.billsReference && normalized.reference_seconds) usageData.reference_seconds = normalized.reference_seconds;
@@ -942,7 +1000,7 @@ export function buildSubmitRequest(ctx) {
 export function parseSubmitResponse(ctx, resp) {
   const body = plainObject(resp.body) || {};
   const taskId = trimmed(body.id || body.task_id);
-  if (!taskId) throw new Error(body.error ? taskError(ctx, body) : "task_id is empty");
+  if (!taskId) throw new Error(taskError(body, resp.statusCode));
   const parsed = parseResult(ctx, body.status || body.stage || body.error ? body : { ...body, status: "submitted" }, resp, false);
   const taskData =
     ctx.files?.length && !body.status && !body.stage && !body.error ? { id: taskId } : { status: parsed.status, stage: parsed.state.pauseStage || undefined };
@@ -1007,12 +1065,17 @@ export function buildQueryRequest(ctx) {
   };
 }
 
-function taskError(ctx, value) {
+// Never relay provider text, including failure reasons saved by older versions.
+function taskError(value, httpStatus) {
   const error = value.error;
-  const message = trimmed(typeof error === "string" ? error : error?.message || error?.code || value.message || value.code);
-  if (/credits|balance|余额|积分/i.test(message)) return "Upstream credit or pricing error";
-  if (/video-artifacts\/|[?&]sig=/i.test(message)) return "task failed";
-  return message && !(ctx.apiKey && message.includes(ctx.apiKey)) ? message.slice(0, 512) : "task failed";
+  const detail = [value.code, error?.code, typeof error === "string" ? error : error?.message, value.message, value.status]
+    .filter((item) => typeof item === "string").join(" ");
+  if (httpStatus === 401 || /invalid_api_key|unauthorized|鉴权/i.test(detail)) return "歪比巴卜服务鉴权失败，请联系管理员。";
+  if (httpStatus === 402 || /credit|balance|pricing|余额|积分|报价/i.test(detail)) return "歪比巴卜服务积分或报价异常，请联系管理员。";
+  if (httpStatus === 429 || /rate_limit|请求过于频繁/i.test(detail)) return "歪比巴卜请求过于频繁，请稍后再试。";
+  if (/cancelled|canceled|已取消/i.test(detail)) return "歪比巴卜任务已取消。";
+  if (/asset|bad file|素材/i.test(detail)) return "歪比巴卜参考素材无效或已过期，请检查后重新上传。";
+  return "歪比巴卜任务失败，请联系管理员。";
 }
 
 // Keep the signed URL byte-for-byte. Never expose the authenticated download_url.
@@ -1025,15 +1088,15 @@ function videoLink(data, apiKey) {
   return { signed_download_url: url, signed_download_url_expires_at: expires };
 }
 
-function refreshVideoLink(ctx) {
-  if (!ctx.taskId || !ctx.baseUrl || !ctx.apiKey) return null;
+function refreshVideoLink(ctx, taskId) {
+  if (!taskId || !ctx.baseUrl || !ctx.apiKey) return null;
   try {
     const response = utils.fetch({
       method: "GET",
-      url: ctx.baseUrl + "/v1/videos/" + encodeURIComponent(ctx.taskId) + "/download-url",
+      url: ctx.baseUrl + "/v1/videos/" + encodeURIComponent(taskId) + "/download-url",
       headers: { Authorization: "Bearer " + ctx.apiKey, Accept: "application/json", "Cache-Control": "no-store" },
     });
-    if (response.status === 200 && response.body?.id === ctx.taskId) return videoLink(response.body, ctx.apiKey);
+    if (response.status === 200 && response.body?.id === taskId) return videoLink(response.body, ctx.apiKey);
   } catch (error) {
     // Signing is optional. Never log the response or retry a completed job.
   }
@@ -1088,7 +1151,7 @@ function parseResult(ctx, body, response, canRefresh) {
   const code = value.error?.code || value.code || value.error;
   const creditError = response?.status === 402 || code === "INSUFFICIENT_CREDITS" || code === "API_PRICING_UNAVAILABLE";
   const status = terminalStatuses[terminal] || (creditError || (!raw && value.error) ? "FAILURE" : statuses[raw]);
-  if (!status) return { status: "UNKNOWN", state: ctx.state || {}, reason: "unrecognized status: " + trimmed(value.status) };
+  if (!status) return { status: "UNKNOWN", state: ctx.state || {}, reason: "歪比巴卜任务状态暂时无法识别，请稍后查询。" };
   const headers = response?.headers || {};
   const retry = trimmed(headers[Object.keys(headers).find((key) => key.toLowerCase() === "retry-after")]);
   const now = Date.now();
@@ -1104,7 +1167,7 @@ function parseResult(ctx, body, response, canRefresh) {
     const id = value.id || value.task_id;
     if (!ctx.taskId || !id || id === ctx.taskId) {
       let link = videoLink(value, ctx.apiKey);
-      if (!link && canRefresh && !(delay > 0) && (!response?.status || response.status === 200)) link = refreshVideoLink(ctx);
+      if (!link && canRefresh && !(delay > 0) && (!response?.status || response.status === 200)) link = refreshVideoLink(ctx, ctx.taskId);
       if (link) Object.assign(taskData, link);
     }
   }
@@ -1114,7 +1177,7 @@ function parseResult(ctx, body, response, canRefresh) {
     if (Number.isFinite(progress) && progress >= 0 && progress <= 100) result.progress = progress + "%";
   }
   if (status === "FAILURE") {
-    result.reason = creditError ? "Upstream credit or pricing error" : taskError(ctx, value);
+    result.reason = taskError(value, response?.status);
   }
   return result;
 }
@@ -1145,6 +1208,13 @@ export function listArtifacts(task) {
 export function buildContentRequest(ctx) {
   const data = plainObject(ctx.data) || {};
   if (ctx.artifactKey === "video" && (actionKind(ctx.action) === "video" || data.object === "video" || trimmed(data.download_url))) {
+    if (ctx.clientRequest.allowRedirect === true && ctx.status === "SUCCESS") {
+      let link = videoLink(data, ctx.apiKey);
+      if (!link || !/^https:\/\/xiaolongbao\.ltd\//i.test(link.signed_download_url)) link = refreshVideoLink(ctx, ctx.upstreamTaskId);
+      if (link && /^https:\/\/xiaolongbao\.ltd\//i.test(link.signed_download_url)) {
+        return { url: link.signed_download_url, method: ctx.clientRequest.method, credentialless: true, redirect: true };
+      }
+    }
     return {
       url: ctx.baseUrl + "/v1/videos/" + encodeURIComponent(ctx.upstreamTaskId) + "/content",
       method: ctx.clientRequest.method,
@@ -1212,7 +1282,7 @@ export const protocols = {
         const url = link ? link.signed_download_url : trimmed(artifacts.video?.url);
         if (url) output.url = url;
       }
-      if (task.status === "FAILURE") output.error = { message: task.fail_reason || "task failed", code: "task_failed" };
+      if (task.status === "FAILURE") output.error = { message: taskError({ message: task.fail_reason }), code: "task_failed" };
       return output;
     },
   },
