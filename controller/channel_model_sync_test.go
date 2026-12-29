@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
+	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -216,4 +217,92 @@ func TestChannelModelSync(t *testing.T) {
 	require.Empty(t, again.Repaired)
 	require.Empty(t, again.Conflicts)
 
+}
+
+func TestChannelModelSyncXiaolongbaoReplacement(t *testing.T) {
+	setupTaskPluginControllerTest(t)
+	db := model.DB
+	conn, err := db.DB()
+	require.NoError(t, err)
+	conn.SetMaxOpenConns(1)
+	t.Cleanup(func() { model.InitChannelCache(); conn.Close() })
+	var version string
+	require.NoError(t, db.Raw("SELECT sqlite_version()").Scan(&version).Error)
+	t.Log("SQLite", version)
+	require.NoError(t, db.AutoMigrate(&model.Model{}, &model.Vendor{}, &model.ChannelModelBinding{}, &model.SystemTask{}))
+	const pluginKey = "xiaolongbao"
+	source := strings.Replace(taskPluginControllerTestSource(pluginKey, "1.8.4"), `fetchMode:`, `usageSchema:{quote_credits:{type:"number",unit:"credit"}}, fetchMode:`, 1) + strings.Replace(syncProbe, "return {items:", "return {mirror_catalog:true,avoid_priced_aliases:true,items:", 1)
+	plugin, err := jsplugin.DefaultRegistry.Register(source, jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { jsplugin.DefaultRegistry.Unregister(pluginKey) })
+	previous, err := common.Marshal(billing_setting.GetPluginBillingExprCopy())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{billing_setting.PluginBillingExprOption: string(previous)}))
+	})
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{billing_setting.PluginBillingExprOption: `{"xiaolongbao::probe-a":"123"}`}))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/list" {
+			fmt.Fprint(w, `{"ids":["a"]}`)
+			return
+		}
+		fmt.Fprint(w, `{"id":"a","alias":"probe-a","text":"new description"}`)
+	}))
+	defer server.Close()
+	setting, mapping := `{"task_plugin_key":"xiaolongbao"}`, `{"old":"a","probe-a":"retired","extra":"a"}`
+	ch := model.Channel{Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled, Key: "test-sync-private-key", Name: "sync-replace", Group: "default", Models: "old,probe-a,extra", ModelMapping: &mapping, BaseURL: &server.URL, Setting: &setting}
+	require.NoError(t, db.Create(&ch).Error)
+	meta := model.Model{ModelName: "probe-a", Description: "legacy", Icon: "user-icon", Status: 1}
+	require.NoError(t, db.Create(&meta).Error)
+	ctx := t.Context()
+	reconcile := func(token string) *model.ModelSyncPreview {
+		t.Helper()
+		p, err := collectChannelModels(ctx, ch.Id)
+		require.NoError(t, err)
+		v, err := p.Reconcile(ctx, token)
+		require.NoError(t, err)
+		return v
+	}
+	preview := reconcile("")
+	require.Empty(t, preview.Conflicts)
+	require.Equal(t, []string{"extra", "old"}, preview.Removed)
+	require.Equal(t, []string{"probe-a"}, preview.Repaired)
+	before, err := model.GetChannelById(ch.Id, true)
+	require.NoError(t, err)
+	require.Equal(t, "old,probe-a,extra", before.Models)
+	reconcile(preview.Version)
+	got, err := model.GetChannelById(ch.Id, true)
+	require.NoError(t, err)
+	require.Equal(t, "probe-a", got.Models)
+	require.JSONEq(t, `{"probe-a":"a"}`, got.GetModelMapping())
+	var after model.Model
+	require.NoError(t, db.First(&after, meta.Id).Error)
+	require.Equal(t, "new description", after.Description)
+	require.Equal(t, "user-icon", after.Icon)
+	require.Zero(t, after.SyncOfficial)
+	expr, err := model.ResolveChannelModelExpr(ctx, ch.Id, plugin, "probe-a", "a")
+	require.NoError(t, err)
+	require.Equal(t, preview.Items[0].BillingExpr, expr)
+	saved, ok := billing_setting.GetPluginBillingExpr(pluginKey, "probe-a")
+	require.True(t, ok)
+	require.Equal(t, "123", saved)
+	require.NoError(t, db.Model(&ch).Update("model_mapping", `{"probe-a":"wrong"}`).Error)
+	repair := reconcile("")
+	require.Empty(t, repair.Conflicts)
+	require.Equal(t, []string{"probe-a"}, repair.Repaired)
+	reconcile(repair.Version)
+	repeat := reconcile("")
+	require.Empty(t, repeat.Conflicts)
+	require.Empty(t, repeat.Removed)
+	require.Empty(t, repeat.Repaired)
+	reconcile(repeat.Version)
+	for _, table := range []any{&model.Model{}, &model.ChannelModelBinding{}, &model.Ability{}} {
+		var count int64
+		require.NoError(t, db.Model(table).Count(&count).Error)
+		require.Equal(t, int64(1), count)
+	}
+	other := model.Channel{Type: constant.ChannelTypeNewAPI, Models: "probe-a", Name: "unrelated"}
+	require.NoError(t, db.Create(&other).Error)
+	require.NotEmpty(t, reconcile("").Conflicts)
 }

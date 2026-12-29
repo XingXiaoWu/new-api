@@ -275,7 +275,7 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (result *TaskS
 	exprStr, overridden, exists := billing_setting.ResolveTaskBillingExpr(pluginKey, modelName, info.UpstreamModelName)
 	if info.GetChannelType() == constant.ChannelTypeTaskPlugin {
 		channelExpr, resolveErr := model.ResolveChannelModelExpr(c.Request.Context(), info.GetChannelID(), pinnedPlugin.Plugin, modelName, info.UpstreamModelName)
-		if resolveErr != nil || channelExpr != "" && exists {
+		if resolveErr != nil || channelExpr != "" && exists && !model.ChannelCatalogOverrides(pluginKey) {
 			return nil, service.TaskErrorWrapperLocal(errors.New("channel model pricing conflict"), "model_price_error", http.StatusBadRequest)
 		}
 		if channelExpr != "" {

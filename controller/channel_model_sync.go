@@ -171,7 +171,7 @@ func collectChannelModels(ctx context.Context, id int) (*model.ChannelModelSync,
 		if plugin.Engine.CallInto(ctx, &compiled, "modelSync", input) != nil || len(compiled.Items) != expectedItems {
 			return nil, errModelSync
 		}
-		if !compiled.AvoidPricedAliases || attempt == 2 {
+		if !compiled.AvoidPricedAliases || attempt == 2 || compiled.MirrorCatalog && model.ChannelCatalogOverrides(plugin.Meta.Key) {
 			break
 		}
 		reserved, _ := input["reserved"].([]string)
