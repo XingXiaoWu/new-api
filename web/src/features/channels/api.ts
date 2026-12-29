@@ -16,6 +16,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { t } from 'i18next'
+import { z } from 'zod'
+
 import type {
   RequestPluginConfigSchema,
   RequestPluginSample,
@@ -131,6 +134,8 @@ export type TaskPluginOption = {
   checkKey?: boolean
   /** The plugin can query the channel balance. */
   balance?: boolean
+  /** The plugin supports versioned channel model synchronization. */
+  modelSync?: boolean
   /** The client paths of the plugin's relay routes. */
   relayPaths?: string[] | null
   /** The relay routes a channel of the plugin can switch on or off. */
@@ -160,6 +165,49 @@ export async function getTaskPluginOptions(): Promise<TaskPluginOption[]> {
   return (requireServerSuccess(response.data).data ?? []).filter(
     (option) => option.task !== false || option.provider === true
   )
+}
+
+const modelSyncResult = z.object({
+  version: z.string().regex(/\S/),
+  items: z.array(
+    z.object({
+      alias: z.string().min(1),
+      upstream_id: z.string().min(1),
+      billing_expr: z.string().min(1),
+      description: z.string(),
+    })
+  ),
+  conflicts: z.array(z.string()),
+})
+
+export async function syncChannelModels(
+  channelId: number,
+  action: { signal: AbortSignal } | { version: string }
+): Promise<z.infer<typeof modelSyncResult>> {
+  const path = `/api/channel/${channelId}/model_sync`
+  const response =
+    'version' in action
+      ? await api.post(
+          `${path}/apply`,
+          { version: action.version },
+          channelActionConfig()
+        )
+      : await api.post(
+          `${path}/preview`,
+          undefined,
+          channelActionConfig({ signal: action.signal })
+        )
+  const payload = requireServerSuccess(response.data)
+  const result = modelSyncResult.safeParse(payload?.data)
+  if (
+    payload?.success !== true ||
+    !result.success ||
+    ('version' in action &&
+      (result.data.conflicts.length > 0 || !result.data.items.length))
+  ) {
+    throw new Error(t('Invalid response'))
+  }
+  return result.data
 }
 
 export type CodexUsageResponse = {

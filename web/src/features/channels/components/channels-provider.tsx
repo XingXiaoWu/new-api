@@ -42,6 +42,7 @@ type DialogType =
   | 'test-channel'
   | 'balance-query'
   | 'fetch-models'
+  | 'model-sync'
   | 'ollama-models'
   | 'inference-status'
   | 'multi-key-manage'

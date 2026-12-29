@@ -24,6 +24,7 @@ import { CopyChannelDialog } from './dialogs/copy-channel-dialog'
 import { EditTagDialog } from './dialogs/edit-tag-dialog'
 import { FetchModelsDialog } from './dialogs/fetch-models-dialog'
 import { InferenceStatusDialog } from './dialogs/inference-status-dialog'
+import { ModelSyncDialog } from './dialogs/model-sync-dialog'
 import { MultiKeyManageDialog } from './dialogs/multi-key-manage-dialog'
 import { OllamaModelsDialog } from './dialogs/ollama-models-dialog'
 import { TagBatchEditDialog } from './dialogs/tag-batch-edit-dialog'
@@ -74,6 +75,14 @@ export function ChannelsDialogs() {
         open={open === 'fetch-models'}
         onOpenChange={(v) => !v && setOpen(null)}
       />
+
+      {open === 'model-sync' && currentRow && (
+        <ModelSyncDialog
+          key={currentRow.id}
+          channel={currentRow}
+          onClose={() => setOpen(null)}
+        />
+      )}
 
       {/* Ollama Models Dialog */}
       <OllamaModelsDialog
