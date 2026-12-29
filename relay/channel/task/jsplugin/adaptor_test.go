@@ -18,6 +18,7 @@ import (
 	"sync"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -33,8 +34,10 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/system_setting"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -3110,7 +3113,147 @@ func TestTaskSubmitCanceledWhileWaitingForHeaders(t *testing.T) {
 	assert.NotContains(t, output, server.URL)
 }
 
+func TestXiaolongbaoUploadWindow(t *testing.T) {
+	previousRedis, previousClient := common.RedisEnabled, common.RDB
+	t.Cleanup(func() { common.RedisEnabled, common.RDB = previousRedis, previousClient })
+	key := xiaolongbaoUploadKey("xiaolongbao", "mock-api-key")
+	assert.NotContains(t, key, "mock-api-key")
+	assert.Equal(t, key, xiaolongbaoUploadKey("waibibabu", "mock-api-key"))
+	assert.Empty(t, xiaolongbaoUploadKey("other", "mock-api-key"))
+	other := xiaolongbaoUploadKey("xiaolongbao", "other-key")
+	t.Run("local window and cancellation", func(t *testing.T) {
+		common.RedisEnabled = false
+		synctest.Test(t, func(t *testing.T) {
+			var limiter uploadLimiter
+			start := time.Now()
+			for range 30 {
+				require.NoError(t, limiter.wait(t.Context(), key))
+			}
+			require.NoError(t, limiter.wait(t.Context(), other))
+			assert.Equal(t, start, time.Now())
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			require.ErrorIs(t, limiter.wait(ctx, key), context.DeadlineExceeded)
+			require.NoError(t, limiter.wait(t.Context(), key))
+			assert.Equal(t, time.Minute, time.Since(start))
+			_, err := limiter.update(t.Context(), key, 10*time.Second)
+			require.NoError(t, err)
+			require.NoError(t, limiter.wait(t.Context(), other))
+			assert.Equal(t, time.Minute, time.Since(start))
+			require.NoError(t, limiter.wait(t.Context(), key))
+			assert.Equal(t, 70*time.Second, time.Since(start))
+		})
+	})
+	t.Run("shared Redis window and cooldown", func(t *testing.T) {
+		server := miniredis.RunT(t)
+		start := time.Unix(1800000000, 0)
+		server.SetTime(start)
+		common.RedisEnabled = true
+		common.RDB = redis.NewClient(&redis.Options{Addr: server.Addr(), MaxRetries: -1})
+		defer common.RDB.Close()
+		var first, second uploadLimiter
+		for range 30 {
+			delay, err := first.update(t.Context(), key, 0)
+			require.NoError(t, err)
+			require.Zero(t, delay)
+		}
+		server.SetTime(start.Add(15 * time.Second))
+		delay, err := second.update(t.Context(), key, 0)
+		require.NoError(t, err)
+		assert.Equal(t, 45*time.Second, delay)
+		server.SetTime(start.Add(time.Minute))
+		delay, err = second.update(t.Context(), key, 0)
+		require.NoError(t, err)
+		assert.Zero(t, delay)
+		_, err = first.update(t.Context(), key, 12*time.Second)
+		require.NoError(t, err)
+		_, err = second.update(t.Context(), key, time.Second)
+		require.NoError(t, err)
+		delay, err = second.update(t.Context(), key, 0)
+		require.NoError(t, err)
+		assert.Equal(t, 12*time.Second, delay)
+		delay, err = second.update(t.Context(), other, 0)
+		require.NoError(t, err)
+		assert.Zero(t, delay)
+	})
+}
+
+func TestXiaolongbaoUploadFailures(t *testing.T) {
+	previousLimiter := xiaolongbaoUploads
+	t.Cleanup(func() { xiaolongbaoUploads = previousLimiter })
+	previous := common.RedisEnabled
+	common.RedisEnabled = false
+	t.Cleanup(func() { common.RedisEnabled = previous })
+	for _, testCase := range []struct {
+		name       string
+		status     int
+		retryAfter string
+		attempts   int
+		elapsed    time.Duration
+	}{
+		{"connection lost", 0, "", 3, 6 * time.Second},
+		{"request timeout", 408, "", 3, 6 * time.Second},
+		{"rate limited", 429, "7", 3, 14 * time.Second},
+		{"long pause", 429, "120", 1, 0},
+		{"service unavailable", 503, "", 3, 6 * time.Second},
+		{"gateway timeout", 504, "", 3, 6 * time.Second},
+		{"invalid type", 422, "", 1, 0},
+		{"unexpected success", 200, "", 1, 0},
+		{"malformed receipt", 201, "", 1, 0},
+		{"other plugin", 503, "", 1, 0},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				xiaolongbaoUploads = &uploadLimiter{}
+				var body bytes.Buffer
+				writer := multipart.NewWriter(&body)
+				part, err := writer.CreateFormFile("assets", "test.png")
+				require.NoError(t, err)
+				_, err = io.WriteString(part, "test-data")
+				require.NoError(t, err)
+				require.NoError(t, writer.Close())
+				form, err := multipart.NewReader(&body, writer.Boundary()).ReadForm(0)
+				require.NoError(t, err)
+				defer form.RemoveAll()
+				asset := uploadAsset{file: form.File["assets"][0], endpoint: "https://example.test/v1/assets?type=image%2Fpng"}
+				attempts := 0
+				client := &http.Client{Transport: taskQueryRoundTripper(func(req *http.Request) (*http.Response, error) {
+					attempts++
+					defer req.Body.Close()
+					data, err := io.ReadAll(req.Body)
+					require.NoError(t, err)
+					assert.Equal(t, "test-data", string(data))
+					assert.EqualValues(t, len(data), req.ContentLength)
+					if testCase.status == 0 {
+						return nil, io.ErrUnexpectedEOF
+					}
+					return &http.Response{StatusCode: testCase.status, Header: http.Header{"Retry-After": {testCase.retryAfter}}, Body: io.NopCloser(strings.NewReader("invalid"))}, nil
+				})}
+				account := xiaolongbaoUploadKey("xiaolongbao", t.Name())
+				if testCase.name == "other plugin" {
+					account = ""
+				}
+				start := time.Now()
+				stage := submitStage{logCtx: t.Context(), started: start}
+				_, failure := new(TaskAdaptor).uploadAssetFile(t.Context(), client, asset, account, "Bearer secret", stage, 1, time.Time{})
+				require.NotNil(t, failure)
+				assert.True(t, failure.NoRetry)
+				assert.Equal(t, testCase.attempts, attempts)
+				assert.Equal(t, testCase.elapsed, time.Since(start))
+				if testCase.status == 429 {
+					delay, err := xiaolongbaoUploads.update(t.Context(), account, 0)
+					require.NoError(t, err)
+					assert.Positive(t, delay)
+				}
+			})
+		})
+	}
+}
+
 func TestXiaolongbaoMultipartLifecycle(t *testing.T) {
+	previousLimiter := xiaolongbaoUploads
+	xiaolongbaoUploads = &uploadLimiter{}
+	t.Cleanup(func() { xiaolongbaoUploads = previousLimiter })
 	service.InitHttpClient()
 	const id = "07808a0f-c8ad-4e2e-8423-d7add3a9db2f"
 	source, err := plugins.Source("xiaolongbao")
@@ -3123,10 +3266,12 @@ func TestXiaolongbaoMultipartLifecycle(t *testing.T) {
 	for _, tc := range []struct {
 		name, mode string
 		fail       bool
+		retry      bool
 	}{
-		{"frames", "first_last_frame", false},
-		{"second upload rejected", "first_last_frame", true},
-		{"video with audio", "reference", false},
+		{name: "frames", mode: "first_last_frame"},
+		{name: "second upload rejected", mode: "first_last_frame", fail: true},
+		{name: "second upload recovers", mode: "first_last_frame", retry: true},
+		{name: "video with audio", mode: "reference"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var uploaded, submitted, checks, refreshes int
@@ -3162,18 +3307,22 @@ func TestXiaolongbaoMultipartLifecycle(t *testing.T) {
 					assert.Equal(t, "application/octet-stream", r.Header.Get("Content-Type"))
 					data, err := io.ReadAll(r.Body)
 					assert.NoError(t, err)
-					if uploaded < len(files) {
-						assert.Equal(t, files[uploaded], string(data))
-						assert.Equal(t, media[uploaded], r.URL.Query().Get("type"))
-					}
+					index := min(uploaded, 1)
+					assert.Equal(t, files[index], string(data))
+					assert.Equal(t, media[index], r.URL.Query().Get("type"))
 					assert.Equal(t, int64(len(data)), r.ContentLength)
 					uploaded++
+					if tc.retry && uploaded == 2 {
+						w.Header().Set("X-Request-Id", "xlb-example-42")
+						w.WriteHeader(http.StatusBadGateway)
+						return
+					}
 					if tc.fail && uploaded == 2 {
 						w.WriteHeader(400)
 						return
 					}
 					w.WriteHeader(201)
-					fmt.Fprintf(w, `{"id":"ref-%d","expires_at":"2099-01-01T00:00:00Z"}`, uploaded)
+					fmt.Fprintf(w, `{"id":"ref-%d","expires_at":"2099-01-01T00:00:00Z"}`, index+1)
 				case "/v1/videos":
 					submitted++
 					assert.NotEmpty(t, r.Header.Get("Idempotency-Key"))
@@ -3237,7 +3386,13 @@ func TestXiaolongbaoMultipartLifecycle(t *testing.T) {
 			for _, private := range []string{"secret", "hello", "ref-1", "z_first", server.URL, files[0]} {
 				assert.NotContains(t, output, private)
 			}
-			assert.Equal(t, 2, uploaded)
+			wantUploads := 2
+			if tc.retry {
+				wantUploads++
+				assert.Contains(t, output, "upstream_request_id=xlb-example-42")
+				assert.Contains(t, output, "upload_attempt=2")
+			}
+			assert.Equal(t, wantUploads, uploaded)
 			if tc.fail {
 				require.NotNil(t, prepErr)
 				assert.True(t, prepErr.NoRetry)
@@ -3254,7 +3409,7 @@ func TestXiaolongbaoMultipartLifecycle(t *testing.T) {
 			require.True(t, prepared)
 			body, err := a.BuildRequestBody(c, info)
 			require.NoError(t, err)
-			assert.Equal(t, 2, uploaded)
+			assert.Equal(t, wantUploads, uploaded)
 			resp, err := a.DoRequest(c, info, body)
 			require.NoError(t, err)
 			parsed, taskErr := a.ParseResponse(c, resp, info)

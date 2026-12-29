@@ -276,8 +276,20 @@ func (a *TaskAdaptor) PrepareTaskAssets(c *gin.Context, info *relaycommon.RelayI
 	}
 	client := *shared
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	if client.Timeout == 0 || client.Timeout > 2*time.Minute {
-		client.Timeout = 2 * time.Minute
+	account := xiaolongbaoUploadKey(a.plugin.Meta.Key, info.ApiKey)
+	for _, item := range plan.Items {
+		path, _, _ := strings.Cut(item.Path, "?")
+		if path != "/v1/assets" {
+			account = ""
+			break
+		}
+	}
+	limit := 2 * time.Minute
+	if account != "" {
+		limit = 5 * time.Minute
+	}
+	if client.Timeout == 0 || client.Timeout > limit {
+		client.Timeout = limit
 	}
 	ctx := c.Request.Context()
 	auth := submit.Header.Get("Authorization")
@@ -285,31 +297,22 @@ func (a *TaskAdaptor) PrepareTaskAssets(c *gin.Context, info *relaycommon.RelayI
 	var earliest time.Time
 	phase = "upload"
 	for i, asset := range assets {
-		file, err := asset.file.Open()
-		if err != nil {
-			return false, uploadFailure(400, "cannot read asset %d", i+1)
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, asset.endpoint, file)
-		if err != nil {
-			file.Close()
-			return false, uploadFailure(400, "invalid asset endpoint")
-		}
-		req.ContentLength = asset.file.Size
-		req.Header.Set("Content-Type", "application/octet-stream")
 		exchange := a.startStage(c, info, "asset_upload",
 			fmt.Sprintf(" asset_index=%d asset_count=%d bytes=%d", i+1, count, asset.file.Size))
-		id, expiry, err := a.uploadReference(&client, req, auth, exchange)
-		if err != nil || id == "" || strings.TrimSpace(id) != id {
-			if err == nil {
-				exchange.log("failed", " reason=missing_id")
-			}
+		receipt, failure := a.uploadAssetFile(ctx, &client, asset, account, auth, exchange, i+1, earliest)
+		if failure != nil {
+			return false, failure
+		}
+		if receipt.ID == "" || strings.TrimSpace(receipt.ID) != receipt.ID {
+			exchange.log("failed", " reason=missing_id")
 			return false, uploadFailure(502, "asset %d upload failed or missing ID", i+1)
 		}
+		expiry := time.UnixMilli(receipt.ExpiresAt)
 		if !expiry.After(time.Now()) {
 			exchange.log("failed", " reason=invalid_expiry")
 			return false, uploadFailure(502, "asset %d expired or missing expiry", i+1)
 		}
-		ids = append(ids, id)
+		ids = append(ids, receipt.ID)
 		if earliest.IsZero() || expiry.Before(earliest) {
 			earliest = expiry
 		}
@@ -332,30 +335,99 @@ func (a *TaskAdaptor) PrepareTaskAssets(c *gin.Context, info *relaycommon.RelayI
 	return true, nil
 }
 
-func (a *TaskAdaptor) uploadReference(client *http.Client, req *http.Request, auth string, exchange submitStage) (string, time.Time, error) {
+type assetReceipt struct {
+	ID        string `json:"id"`
+	ExpiresAt int64  `json:"expiresAt"`
+}
+
+func (a *TaskAdaptor) uploadAssetFile(ctx context.Context, client *http.Client, asset uploadAsset, account, auth string, stage submitStage, index int, earliest time.Time) (assetReceipt, *dto.TaskError) {
+	if account != "" {
+		deadline := time.Now().Add(15 * time.Minute)
+		if !earliest.IsZero() && earliest.Before(deadline) {
+			deadline = earliest
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+	for attempt := 1; ; attempt++ {
+		exchange := newAssetUploadAttempt(stage, attempt)
+		if account != "" {
+			if err := xiaolongbaoUploads.wait(ctx, account); err != nil {
+				exchange.log("failed", " reason="+submitReason(ctx, err, "upload_limiter"))
+				return assetReceipt{}, uploadFailure(503, "asset %d upload unavailable", index)
+			}
+		}
+		file, err := asset.file.Open()
+		if err != nil {
+			return assetReceipt{}, uploadFailure(400, "cannot read asset %d", index)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, asset.endpoint, file)
+		if err != nil {
+			file.Close()
+			return assetReceipt{}, uploadFailure(400, "invalid asset endpoint")
+		}
+		req.ContentLength = asset.file.Size
+		req.Header.Set("Content-Type", "application/octet-stream")
+		receipt, status, retryAfter, err := a.uploadReference(client, req, auth, exchange, account != "")
+		if err == nil {
+			return receipt, nil
+		}
+		if account == "" || ctx.Err() != nil {
+			break
+		}
+		delay := uploadRetryDelay(status, err, retryAfter, attempt)
+		if status == http.StatusTooManyRequests {
+			if _, err := xiaolongbaoUploads.update(ctx, account, delay); err != nil {
+				exchange.log("failed", " reason=upload_limiter")
+				break
+			}
+		}
+		if attempt >= 3 || delay <= 0 || delay > time.Minute {
+			break
+		}
+		exchange.log("retry", fmt.Sprintf(" status=%d delay_ms=%d", status, delay.Milliseconds()))
+		select {
+		case <-ctx.Done():
+			return assetReceipt{}, uploadFailure(502, "asset %d upload interrupted", index)
+		case <-time.After(delay):
+		}
+	}
+	return assetReceipt{}, uploadFailure(502, "asset %d upload failed or missing ID", index)
+}
+
+func (a *TaskAdaptor) uploadReference(client *http.Client, req *http.Request, auth string, exchange submitStage, xiaolongbao bool) (assetReceipt, int, string, error) {
 	req.Header.Set("Authorization", auth)
 	req.Header.Set("Accept", "application/json")
 	ctx := req.Context()
 	resp, err := client.Do(exchange.trace(req))
-	exchange.result(ctx, resp, err)
 	if err != nil {
-		return "", time.Time{}, err
+		exchange.result(ctx, resp, err)
+		return assetReceipt{}, 0, "", err
 	}
 	defer resp.Body.Close()
+	if requestID := resp.Header.Get("X-Request-Id"); xiaolongbao && validUploadRequestID(requestID) && !strings.Contains(requestID, strings.TrimPrefix(auth, "Bearer ")) {
+		exchange.fields += " upstream_request_id=" + requestID
+	}
+	exchange.result(ctx, resp, nil)
+	if resp.StatusCode/100 != 2 || xiaolongbao && resp.StatusCode != http.StatusCreated {
+		exchange.log("failed", " reason=invalid_upload_response")
+		return assetReceipt{}, resp.StatusCode, resp.Header.Get("Retry-After"), errors.New("invalid upload status")
+	}
 	const limit = 64 << 10
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	var body any
-	if resp.StatusCode/100 != 2 || err != nil || len(data) > limit || common.Unmarshal(data, &body) != nil {
+	if err != nil || len(data) > limit || common.Unmarshal(data, &body) != nil {
 		exchange.log("failed", " reason="+submitReason(ctx, err, "invalid_upload_response"))
-		return "", time.Time{}, errors.New("invalid upload response")
+		if err == nil {
+			err = errors.New("invalid upload response")
+		}
+		return assetReceipt{}, resp.StatusCode, resp.Header.Get("Retry-After"), err
 	}
-	var result struct {
-		ID        string `json:"id"`
-		ExpiresAt int64  `json:"expiresAt"`
-	}
+	var result assetReceipt
 	err = a.plugin.Engine.CallInto(ctx, &result, "parseAssetUpload", map[string]any{"status": resp.StatusCode, "body": body})
 	if err != nil {
 		exchange.log("failed", " reason="+submitReason(ctx, err, "parse_upload"))
 	}
-	return result.ID, time.UnixMilli(result.ExpiresAt), err
+	return result, resp.StatusCode, "", err
 }
