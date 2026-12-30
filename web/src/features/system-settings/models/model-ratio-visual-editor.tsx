@@ -78,6 +78,8 @@ import {
 } from './model-pricing-sheet'
 import {
   buildModelRow,
+  displayBillingMode,
+  hasTaskPrice,
   isBasePricingUnset,
   type ModelRow,
 } from './model-pricing-snapshots'
@@ -338,8 +340,14 @@ const ModelRatioVisualEditorComponent = forwardRef<
     const draftByName = new Map(
       pricingRows(draftOptions).map((row) => [row.name, row])
     )
-    // A plugin model that was never priced has no saved row; list it so its
-    // pricing issue can be seen and fixed here.
+    const syncedChannels = new Map<string, number>()
+    for (const [name, entry] of entries) {
+      const channelId = entry.plugin_variants?.find(
+        (variant) => variant.synced_channel_id
+      )?.synced_channel_id
+      if (channelId) syncedChannels.set(name, channelId)
+    }
+    // Both unpriced and channel-only models can lack a global price row.
     const modelNames =
       filterMode === 'unset'
         ? new Set(candidateModelNames ?? [])
@@ -347,23 +355,28 @@ const ModelRatioVisualEditorComponent = forwardRef<
             ...savedByName.keys(),
             ...draftByName.keys(),
             ...pricingIssues.keys(),
+            ...syncedChannels.keys(),
           ])
 
     return (
       [...modelNames]
-        .map((name) =>
-          buildModelRow(name, savedByName.get(name), draftByName.get(name))
-        )
+        .map((name) => ({
+          ...buildModelRow(name, savedByName.get(name), draftByName.get(name)),
+          syncedChannelId: syncedChannels.get(name),
+        }))
         // A pending deletion stays listed with its undo action until saved.
         .filter(
           (row) =>
             filterMode !== 'unset' ||
-            (!row.isDraftDeleted && isBasePricingUnset(row.saved))
+            (!row.isDraftDeleted &&
+              !row.syncedChannelId &&
+              isBasePricingUnset(row.saved))
         )
         .sort((a, b) => a.name.localeCompare(b.name))
     )
   }, [
     candidateModelNames,
+    entries,
     filterMode,
     pricingIssues,
     savedOptions,
@@ -378,17 +391,8 @@ const ModelRatioVisualEditorComponent = forwardRef<
       [TASK_PRICING_MODE_FILTER]: 0,
     }
     for (const model of models) {
-      const mode =
-        model.billingMode === 'per-request' ||
-        model.billingMode === 'tiered_expr'
-          ? model.billingMode
-          : 'per-token'
-      counts[mode] += 1
-      if (
-        taskModelNames.has(model.name) &&
-        model.billingMode === 'tiered_expr' &&
-        Boolean(model.billingExpr)
-      ) {
+      counts[displayBillingMode(model)] += 1
+      if (hasTaskPrice(model, taskModelNames)) {
         counts[TASK_PRICING_MODE_FILTER] += 1
       }
     }
@@ -716,7 +720,11 @@ const ModelRatioVisualEditorComponent = forwardRef<
 
     let count = targets.length
     if (copyingPlugin) {
-      if (!sourcePlugin || sourcePlugin.stale) {
+      if (
+        !sourcePlugin ||
+        sourcePlugin.stale ||
+        sourcePlugin.synced_channel_id
+      ) {
         toast.error(t('This provider is unavailable for this model.'))
         return
       }
@@ -748,6 +756,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
         if (
           !variant ||
           variant.stale ||
+          variant.synced_channel_id ||
           taskExpressionCompatible(expression, variant.usage_schema) === false
         ) {
           skipped.push(name)
@@ -1018,7 +1027,10 @@ const ModelRatioVisualEditorComponent = forwardRef<
           size='sm'
           disabled={
             !editData ||
-            (copyingPlugin && (!sourcePlugin || sourcePlugin.stale))
+            (copyingPlugin &&
+              (!sourcePlugin ||
+                sourcePlugin.stale ||
+                Boolean(sourcePlugin.synced_channel_id)))
           }
           onClick={handleBatchCopy}
         >

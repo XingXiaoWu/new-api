@@ -72,6 +72,7 @@ export function TaskPluginPricingEditor(props: TaskPluginPricingEditorProps) {
   const usesExpression = props.modelBillingMode !== 'ratio'
   const incompatible = props.variants.filter((variant) => {
     if (
+      variant.synced_channel_id ||
       variant.stale ||
       !usesExpression ||
       Object.hasOwn(props.expressions, variant.plugin_key)
@@ -177,6 +178,26 @@ export function TaskPluginPricingEditor(props: TaskPluginPricingEditorProps) {
       )}
       {props.variants.map((variant) => {
         const key = variant.plugin_key
+        if (variant.synced_channel_id) {
+          return (
+            <TabsContent
+              key={key}
+              value={key}
+              keepMounted
+              className='space-y-3'
+            >
+              <div className='text-muted-foreground text-sm'>
+                {t('Synced')} · {t('Channel ID')}: {variant.synced_channel_id}
+              </div>
+              <div className='text-sm font-medium'>
+                {t('Billing expression')}
+              </div>
+              <code className='block max-h-40 overflow-auto rounded-md border p-3 text-xs break-all whitespace-pre-wrap'>
+                {variant.effective}
+              </code>
+            </TabsContent>
+          )
+        }
         const separate = Object.hasOwn(props.expressions, key)
         if (variant.stale) {
           return (

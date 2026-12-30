@@ -54,6 +54,8 @@ export type ModelPricingSnapshot = {
 }
 
 export type ModelRow = ModelPricingSnapshot & {
+  // Display only: never copy channel bindings into the editable snapshots.
+  syncedChannelId?: number
   saved?: ModelPricingSnapshot
   draft?: ModelPricingSnapshot
   isDraftChanged: boolean
@@ -69,6 +71,22 @@ export const isBasePricingUnset = (snapshot?: ModelPricingSnapshot) =>
   (snapshot.billingMode !== 'tiered_expr' &&
     !hasPricingValue(snapshot.price) &&
     !hasPricingValue(snapshot.ratio))
+
+export const displayBillingMode = (row: ModelRow) =>
+  (row.syncedChannelId && isBasePricingUnset(row)) ||
+  row.billingMode === 'tiered_expr'
+    ? 'tiered_expr'
+    : row.billingMode === 'per-request'
+      ? 'per-request'
+      : 'per-token'
+
+export const hasTaskPrice = (row: ModelRow, names?: Set<string>) =>
+  Boolean(
+    row.syncedChannelId ||
+    (names?.has(row.name) &&
+      row.billingMode === 'tiered_expr' &&
+      row.billingExpr)
+  )
 
 const toNumberOrNull = (value?: string) => {
   if (!hasPricingValue(value)) return null

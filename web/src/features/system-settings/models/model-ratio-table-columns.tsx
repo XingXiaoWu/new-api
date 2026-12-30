@@ -27,7 +27,10 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { cn } from '@/lib/utils'
 
 import {
+  displayBillingMode,
   getModeLabel,
+  hasTaskPrice,
+  isBasePricingUnset,
   getPriceChangeKind,
   getPriceDetail,
   getPriceSummary,
@@ -100,14 +103,14 @@ export function buildModelRatioColumns({
       cell: ({ row }) => {
         const issues = pricingIssues?.get(row.original.name)
         const isTaskModel = Boolean(taskModelNames?.has(row.original.name))
-        const hasConfiguredTaskPricing =
-          row.original.billingMode === 'tiered_expr' &&
-          Boolean(row.original.billingExpr)
         // A price that needs attention must not look configured.
         const showTaskPricingBadge =
-          !issues && isTaskModel && hasConfiguredTaskPricing
+          !issues && hasTaskPrice(row.original, taskModelNames)
         const showTieredBadge =
-          !issues && row.original.billingMode === 'tiered_expr' && !isTaskModel
+          !issues &&
+          row.original.billingMode === 'tiered_expr' &&
+          !isTaskModel &&
+          !row.original.syncedChannelId
         const issueText = issues
           ?.map((issue) =>
             t('{{name}}: {{reason}}', {
@@ -180,13 +183,14 @@ export function buildModelRatioColumns({
       enableHiding: false,
     },
     {
-      accessorKey: 'billingMode',
+      id: 'billingMode',
+      accessorFn: displayBillingMode,
       header: ({ column }) => (
         <DataTableColumnHeader column={column} title={t('Mode')} />
       ),
       cell: ({ row }) => (
         <span className='text-foreground block truncate'>
-          {t(getModeLabel(row.original.billingMode))}
+          {t(getModeLabel(row.getValue('billingMode')))}
         </span>
       ),
       filterFn: (row, id, value) => {
@@ -197,11 +201,7 @@ export function buildModelRatioColumns({
         ) {
           return false
         }
-        return (
-          Boolean(taskModelNames?.has(row.original.name)) &&
-          row.original.billingMode === 'tiered_expr' &&
-          Boolean(row.original.billingExpr)
-        )
+        return hasTaskPrice(row.original, taskModelNames)
       },
       meta: { label: t('Mode') },
     },
@@ -218,10 +218,14 @@ export function buildModelRatioColumns({
           )}
         >
           <span className='truncate font-medium'>
-            {getPriceSummary(row.original, t)}
+            {row.original.syncedChannelId && isBasePricingUnset(row.original)
+              ? t('Expression pricing')
+              : getPriceSummary(row.original, t)}
           </span>
           <span className='text-muted-foreground truncate text-xs'>
-            {getPriceDetail(row.original, t)}
+            {row.original.syncedChannelId
+              ? `${t('Synced')} · ${t('Channel ID')}: ${row.original.syncedChannelId}`
+              : getPriceDetail(row.original, t)}
           </span>
         </div>
       ),

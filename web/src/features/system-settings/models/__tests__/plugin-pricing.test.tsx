@@ -49,6 +49,37 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+it('shows a synced channel price instead of an editable global override', async () => {
+  const expression = 'tier("request", u("credits") * 0.12 / 7.3)'
+  render(
+    <TaskPluginPricingEditor
+      variants={[
+        {
+          plugin_key: 'alpha',
+          plugin_name: 'Alpha',
+          synced_channel_id: 42,
+          usage_schema: { credits: { type: 'number', unit: 'credit' } },
+          configured: '123',
+          effective: expression,
+          compatible: true,
+        },
+      ]}
+      expressions={{ alpha: '123' }}
+      modelExpression=''
+      currency={USD_PRICING_CURRENCY}
+      onChange={vi.fn()}
+    >
+      Default
+    </TaskPluginPricingEditor>
+  )
+  await userEvent.setup().click(screen.getByRole('tab', { name: 'Alpha' }))
+  const panel = within(screen.getByRole('tabpanel', { name: 'Alpha' }))
+  expect(panel.getByText(expression)).toBeVisible()
+  expect(panel.getByText(/Channel ID: 42/)).toBeVisible()
+  expect(panel.queryByRole('switch')).not.toBeInTheDocument()
+  expect(panel.queryByText('123')).not.toBeInTheDocument()
+})
+
 it('keeps provider drafts across tabs and saves nested expressions with the model version', async () => {
   useAuthStore
     .getState()

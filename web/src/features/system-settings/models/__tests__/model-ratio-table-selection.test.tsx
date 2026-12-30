@@ -456,6 +456,7 @@ it('copies the active plugin price only to compatible models of that plugin', as
     'images',
     'stale',
     'unbound',
+    'synced',
   ]
   const { onChange } = await renderEditor({
     issues: [],
@@ -488,6 +489,7 @@ it('copies the active plugin price only to compatible models of that plugin', as
                 compatible: true,
                 configured: '',
                 effective: '',
+                synced_channel_id: name === 'synced' ? 42 : undefined,
                 stale: name === 'stale',
               },
             ],
@@ -504,6 +506,10 @@ it('copies the active plugin price only to compatible models of that plugin', as
     if (!row) throw new Error(name)
     fireEvent.click(within(row).getByRole('checkbox'))
   }
+  const syncedRow = screen.getByText('synced').closest('tr')!
+  expect(within(syncedRow).getByText('Task pricing')).toBeVisible()
+  expect(within(syncedRow).getByText(/Channel ID: 42/)).toBeVisible()
+  expect(within(syncedRow).queryByText('Unset price')).not.toBeInTheDocument()
   fireEvent.click(screen.getByRole('button', { name: 'Copy Alpha pricing' }))
   await waitFor(() => expect(onChange).toHaveBeenCalled())
   const updated = Object.fromEntries(onChange.mock.calls)

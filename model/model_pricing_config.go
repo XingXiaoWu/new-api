@@ -42,14 +42,16 @@ type ModelPricingEntry struct {
 }
 
 type ModelPricingPluginVariant struct {
-	PluginKey     string                               `json:"plugin_key"`
-	PluginName    string                               `json:"plugin_name"`
-	Icon          string                               `json:"icon,omitempty"`
-	UsageSchema   map[string]jsplugin.UsageFieldSchema `json:"usage_schema"`
-	UsageExamples []jsplugin.UsageExample              `json:"usage_examples,omitempty"`
-	Configured    string                               `json:"configured"`
-	Effective     string                               `json:"effective"`
-	Compatible    bool                                 `json:"compatible"`
+	// A confirmed channel price is effective only on its route, never a saved plugin override.
+	SyncedChannelID int                                  `json:"synced_channel_id,omitempty"`
+	PluginKey       string                               `json:"plugin_key"`
+	PluginName      string                               `json:"plugin_name"`
+	Icon            string                               `json:"icon,omitempty"`
+	UsageSchema     map[string]jsplugin.UsageFieldSchema `json:"usage_schema"`
+	UsageExamples   []jsplugin.UsageExample              `json:"usage_examples,omitempty"`
+	Configured      string                               `json:"configured"`
+	Effective       string                               `json:"effective"`
+	Compatible      bool                                 `json:"compatible"`
 	// Relay reports that the plugin also relays the model, so a model-level
 	// price prices its tasks only per call or with u().
 	Relay bool `json:"relay,omitempty"`
@@ -246,6 +248,7 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 	}
 	builtins := billing_setting.GetBuiltinBillingExprCopy()
 	generation := jsplugin.DefaultRegistry.Generation()
+	view := loadFreshTaskAliasView(generation)
 	if len(names) == 0 {
 		nameSet := make(map[string]bool)
 		for key, entries := range values {
@@ -262,9 +265,9 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 		}
 		// A built-in price is listed once it is saved or an enabled channel
 		// serves its model; unused built-ins stay out of the full snapshot.
-		bindings := loadFreshTaskAliasView(generation).pricingBindings
 		for _, name := range GetEnabledModels() {
-			if _, builtin := builtins[name]; builtin || len(bindings[name]) > 0 {
+			_, synced := view.channelPrices[name]
+			if _, builtin := builtins[name]; builtin || synced || len(view.pricingBindings[name]) > 0 {
 				nameSet[name] = true
 			}
 		}
@@ -290,10 +293,14 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 			}
 		}
 		configuredVariants, _ := configured[billing_setting.PluginBillingExprOption].(map[string]any)
-		if len(plugins) > 0 || len(configuredVariants) > 0 {
+		binding, synced := view.channelPrices[name]
+		if synced || len(plugins) > 0 || len(configuredVariants) > 0 {
 			keys := make(map[string]bool, len(plugins)+len(configuredVariants))
 			for _, plugin := range plugins {
 				keys[plugin.Meta.Key] = true
+			}
+			if synced {
+				keys[binding.PluginKey] = true
 			}
 			for key := range configuredVariants {
 				keys[key] = true
@@ -302,7 +309,8 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 				configuredValue, overridden := configuredVariants[key]
 				configuredExpr, _ := configuredValue.(string)
 				plugin, exists := generation.Get(key)
-				if !exists || !slices.Contains(plugins, plugin) {
+				channelPrice := synced && binding.PluginKey == key
+				if !exists || (!channelPrice && !slices.Contains(plugins, plugin)) {
 					variant := ModelPricingPluginVariant{
 						PluginKey: key, PluginName: key, Configured: configuredExpr,
 						UsageSchema: map[string]jsplugin.UsageFieldSchema{}, Stale: true,
@@ -314,19 +322,24 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 					continue
 				}
 				schema, examples := plugin.Meta.UsageForModel(name)
+				channelID := 0
+				expression := configuredExpr
+				modelExpr := entry.Effective["billing_setting.billing_mode"] == billing_setting.BillingModeTieredExpr
+				if channelPrice && (ChannelCatalogOverrides(key) || (!overridden && !modelExpr)) {
+					schema, examples = plugin.Meta.UsageForModels(binding.UpstreamID, name)
+					channelID, expression, overridden = binding.ChannelID, binding.BillingExpr, true
+				} else if !overridden && modelExpr {
+					expression, _ = entry.Effective["billing_setting.billing_expr"].(string)
+				}
 				if schema == nil {
 					schema = map[string]jsplugin.UsageFieldSchema{}
-				}
-				expression := configuredExpr
-				if !overridden && entry.Effective["billing_setting.billing_mode"] == billing_setting.BillingModeTieredExpr {
-					expression, _ = entry.Effective["billing_setting.billing_expr"].(string)
 				}
 				relaysModel := plugin.Meta.RelaysModel(name)
 				entry.PluginVariants = append(entry.PluginVariants, ModelPricingPluginVariant{
 					PluginKey: plugin.Meta.Key, PluginName: plugin.Meta.Name, Icon: plugin.Meta.Icon,
 					UsageSchema: schema, UsageExamples: examples, Configured: configuredExpr, Effective: expression,
 					Compatible: billing_setting.TaskExprCompatible(expression, schema) && billing_setting.TaskPriceExpr(expression, overridden, relaysModel),
-					Relay:      relaysModel,
+					Relay:      relaysModel, SyncedChannelID: channelID,
 				})
 			}
 		}
@@ -442,7 +455,7 @@ func GetModelPricingIssues(pluginKey string) ([]ModelPricingIssue, error) {
 			if pluginKey != "" && variant.PluginKey != pluginKey {
 				continue
 			}
-			overridden := variant.Configured != ""
+			overridden := variant.SyncedChannelID != 0 || variant.Configured != ""
 			reason := ModelPricingIssueUnconfigured
 			switch {
 			case variant.Stale && slices.Contains(stopped[variant.PluginKey], entry.ModelName):

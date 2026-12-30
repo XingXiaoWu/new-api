@@ -833,7 +833,11 @@ export const ModelPricingEditorPanel = forwardRef<
     setPluginExpressions((current) => {
       const next = { ...current }
       for (const variant of pluginVariants ?? []) {
-        if (!variant.stale && !Object.hasOwn(next, variant.plugin_key)) {
+        if (
+          !variant.stale &&
+          !variant.synced_channel_id &&
+          !Object.hasOwn(next, variant.plugin_key)
+        ) {
           next[variant.plugin_key] = inheritedExpression
         }
       }

@@ -394,7 +394,31 @@ func TestChannelModelSyncXiaolongbaoReplacement(t *testing.T) {
 	saved, ok := billing_setting.GetPluginBillingExpr(pluginKey, "probe-a")
 	require.True(t, ok)
 	require.Equal(t, "123", saved)
+	for _, names := range [][]string{nil, {"probe-a"}} {
+		snapshot, err := model.GetModelPricingSnapshot(names)
+		require.NoError(t, err)
+		var variants []model.ModelPricingPluginVariant
+		for _, entry := range snapshot.Entries {
+			if entry.ModelName == "probe-a" {
+				variants = entry.PluginVariants
+			}
+		}
+		require.Len(t, variants, 1)
+		assert.Equal(t, pluginKey, variants[0].PluginKey)
+		assert.Equal(t, ch.Id, variants[0].SyncedChannelID)
+		assert.Equal(t, expr, variants[0].Effective)
+		assert.True(t, variants[0].Compatible)
+		assert.NotContains(t, snapshot.Options[billing_setting.PluginBillingExprOption], expr)
+	}
 	require.NoError(t, db.Model(&ch).Update("model_mapping", `{"probe-a":"wrong"}`).Error)
+	model.InitChannelCache()
+	invalid, err := model.GetModelPricingSnapshot([]string{"probe-a"})
+	require.NoError(t, err)
+	require.Len(t, invalid.Entries, 1)
+	for _, variant := range invalid.Entries[0].PluginVariants {
+		assert.Zero(t, variant.SyncedChannelID)
+		assert.NotEqual(t, expr, variant.Effective)
+	}
 	repair := reconcile("")
 	require.Empty(t, repair.Conflicts)
 	require.Equal(t, []string{"probe-a"}, repair.Repaired)
