@@ -706,8 +706,20 @@ func TestXiaolongbaoModelSync(t *testing.T) {
 	descriptions := map[string]string{}
 	for _, item := range items {
 		row := item.(map[string]any)
-		require.Len(t, row, 4)
 		alias := row["alias"].(string)
+		if alias == "次-seedream-5.5-图片-1" {
+			// The only size here is a pixel pair, not a resolution tier.
+			require.Len(t, row, 4)
+			assert.NotContains(t, row, "generation_options")
+		} else {
+			require.Len(t, row, 5)
+			require.Contains(t, row, "generation_options")
+		}
+		if alias == "秒-muse-标准-1" {
+			raw, err := common.Marshal(row["generation_options"])
+			require.NoError(t, err)
+			assert.JSONEq(t, `{"type":"video","modes":[{"id":"text","resolutions":["720p"],"aspect_ratios":["1:1"],"durations":{"720p":[5]}}]}`, string(raw))
+		}
 		aliases[alias] = row["upstream_id"].(string)
 		descriptions[alias] = row["description"].(string)
 		assert.Equal(t, `tier("request", u("quote_credits") * 0.12 / 7.3)`, row["billing_expr"])

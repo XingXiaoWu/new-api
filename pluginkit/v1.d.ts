@@ -325,7 +325,17 @@ export declare function report(ctx: TransformContext, record: ReportRecord): voi
 
 /** Optional new-api administrator channel-sync hook. It is not a required capability. The host performs only bounded relative-path GETs and supplies ordered parsed responses. */
 export interface ModelSyncResponse {status: 200; body: Readonly<Record<string, JSONValue>>}
-export interface ModelSyncItem {alias: string; upstream_id: string; billing_expr: string; description: string}
+export interface ModelGenerationOptions {
+  type: "image" | "video";
+  modes: readonly {
+    id: string;
+    resolutions?: readonly string[];
+    default_resolution?: string;
+    aspect_ratios?: readonly string[];
+    durations?: Readonly<Record<string, readonly number[]>>;
+  }[];
+}
+export interface ModelSyncItem {alias: string; upstream_id: string; billing_expr: string; description: string; generation_options?: ModelGenerationOptions}
 export type ModelSyncContext =
   | {stage: "list"}
   | {stage: "details"; lists: readonly ModelSyncResponse[]}

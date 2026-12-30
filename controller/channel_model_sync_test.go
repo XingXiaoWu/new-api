@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -27,11 +28,15 @@ export function modelSync(ctx) {
  return {items:ctx.details.map((r,i)=> {
   if(r.status!==200 || r.body.id!==ctx.lists[0].body.ids[i]) throw Error('order');
   const id=r.body.id;
-  return {alias:ctx.previous[id] || r.body.alias,upstream_id:id,description:r.body.text,billing_expr:'tier("request", u("quote_credits") * 0.12 / 7.3)'};
+  return {alias:ctx.previous[id] || r.body.alias,upstream_id:id,description:r.body.text,generation_options:r.body.generation_options,billing_expr:'tier("request", u("quote_credits") * 0.12 / 7.3)'};
  })};
 }`
 
 func TestChannelModelSync(t *testing.T) {
+	originalDB := model.DB
+	initModelListColumnNames(t)
+	model.DB = originalDB
+	withSelfUseModeDisabled(t)
 	setupTaskPluginControllerTest(t)
 	db := model.DB
 	conn, err := db.DB()
@@ -79,7 +84,23 @@ func TestChannelModelSync(t *testing.T) {
 			http.Error(w, key, 503)
 			return
 		}
-		fmt.Fprintf(w, `{"id":%q,"alias":%q,"text":%q}`, id, alias, text)
+		options := `null`
+		if state != "legacy" {
+			seconds := 6
+			if state == "new-options" {
+				seconds = 9
+			}
+			options = fmt.Sprintf(`{"type":"video","private":%q,"modes":[{"id":"text","resolutions":["720p"],"durations":{"720p":[%d]}}]}`, key, seconds)
+		}
+		if state == "private-options" {
+			// Credentials and another binding's ID must not become public choices.
+			value := key
+			if id == "b" {
+				value = "a"
+			}
+			options = fmt.Sprintf(`{"type":"image","modes":[{"id":"text","resolutions":[%q]}]}`, value)
+		}
+		fmt.Fprintf(w, `{"id":%q,"alias":%q,"text":%q,"generation_options":%s}`, id, alias, text, options)
 	}))
 	defer server.Close()
 	setting, mapping := `{"task_plugin_key":"sync-probe"}`, `{"manual":"manualID"}`
@@ -168,6 +189,88 @@ func TestChannelModelSync(t *testing.T) {
 	require.Empty(t, otherPrice)
 	_, err = model.ResolveChannelModelExpr(ctx, ch.Id, plugin, "probe-a", "b")
 	require.Error(t, err)
+
+	list := func(t *testing.T, group string, limit map[string]bool) map[string]*model.GenerationOptions {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		common.SetContextKey(c, constant.ContextKeyTokenGroup, group)
+		if limit != nil {
+			common.SetContextKey(c, constant.ContextKeyTokenModelLimitEnabled, true)
+			common.SetContextKey(c, constant.ContextKeyTokenModelLimit, limit)
+		}
+		ListModels(c, constant.ChannelTypeOpenAI)
+		require.Equal(t, http.StatusOK, recorder.Code)
+		for _, private := range []string{key, "private", "upstream_id", "billing_expr", "channel_id", "quote_credits", "manualID"} {
+			assert.NotContains(t, recorder.Body.String(), private)
+		}
+		var response struct {
+			Data []struct {
+				ID      string                   `json:"id"`
+				Options *model.GenerationOptions `json:"generation_options"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+		result := make(map[string]*model.GenerationOptions)
+		for _, item := range response.Data {
+			result[item.ID] = item.Options
+		}
+		assert.NotContains(t, recorder.Body.String(), `"generation_options":null`)
+		return result
+	}
+	limited := list(t, "default", map[string]bool{"probe-a": true, "manual": true})
+	require.Len(t, limited, 1) // manual lacks billing; probe-b is outside the token limit.
+	require.NotNil(t, limited["probe-a"])
+	require.Len(t, limited["probe-a"].Modes, 1)
+	require.Equal(t, []int{6}, limited["probe-a"].Modes[0].Durations["720p"])
+	// Only options changed: stale confirmations fail, previews don't publish,
+	// and a later catalog without options clears the already warm cache.
+	before := preview()
+	mode.Store("new-options")
+	refresh := preview()
+	require.NotEqual(t, before.Version, refresh.Version)
+	_, err = collect().Reconcile(ctx, before.Version)
+	require.Error(t, err)
+	require.Equal(t, limited["probe-a"], list(t, "default", nil)["probe-a"])
+	_, err = collect().Reconcile(ctx, refresh.Version)
+	require.NoError(t, err)
+	updated := list(t, "default", nil)["probe-a"]
+	require.NotNil(t, updated)
+	require.Len(t, updated.Modes, 1)
+	require.Equal(t, []int{9}, updated.Modes[0].Durations["720p"])
+	mode.Store("private-options")
+	for _, item := range preview().Items {
+		require.Nil(t, item.GenerationOptions)
+	}
+	mode.Store("legacy")
+	_, err = collect().Reconcile(ctx, preview().Version)
+	require.NoError(t, err)
+	require.Equal(t, map[string]*model.GenerationOptions{"probe-a": nil, "probe-b": nil}, list(t, "default", nil))
+	mode.Store("")
+	_, err = collect().Reconcile(ctx, preview().Version)
+	require.NoError(t, err)
+	t.Run("same alias in other groups and fallback routes", func(t *testing.T) {
+		withSelfUseModeEnabled(t)
+		other.Models, other.Group, other.Status = "probe-a", "vip", common.ChannelStatusEnabled
+		require.NoError(t, db.Save(&other).Error)
+		require.NoError(t, other.UpdateAbilities(nil))
+		model.InitChannelCache()
+		require.Equal(t, limited["probe-a"], list(t, "default", nil)["probe-a"])
+		require.Equal(t, map[string]*model.GenerationOptions{"probe-a": nil}, list(t, "vip", nil))
+		require.Nil(t, model.ModelGenerationOptions([]string{"probe-a"}, []string{"default", "vip"})["probe-a"])
+		other.Group = "default"
+		require.NoError(t, db.Save(&other).Error)
+		require.NoError(t, other.UpdateAbilities(nil))
+		model.InitChannelCache()
+		shared := list(t, "default", nil)
+		require.Contains(t, shared, "probe-a")
+		require.Nil(t, shared["probe-a"])
+		require.NotNil(t, shared["probe-b"])
+		require.NoError(t, db.Where("channel_id = ?", other.Id).Delete(&model.Ability{}).Error)
+		require.NoError(t, db.Model(&other).Update("models", "unrelated").Error)
+		model.InitChannelCache()
+	})
 	mode.Store("missing")
 	require.NotEmpty(t, preview().Conflicts)
 	mode.Store("update")
@@ -185,6 +288,9 @@ func TestChannelModelSync(t *testing.T) {
 	// Restore missing routes even if the metadata and price are unchanged.
 	require.NoError(t, db.Model(&meta).Update("description", "revised").Error)
 	require.NoError(t, db.Model(&ch).Updates(map[string]any{"models": "manual,probe-b", "model_mapping": `{"manual":"manualID","probe-b":"b"}`}).Error)
+	model.InitChannelCache()
+	require.NotContains(t, list(t, "default", nil), "probe-a")
+	require.Nil(t, model.ModelGenerationOptions([]string{"probe-a"}, []string{"default"})["probe-a"])
 	mode.Store("missing")
 	mirror := func() *model.ChannelModelSync { plan := collect(); plan.MirrorCatalog = true; return plan }
 	snapshot, err := mirror().Reconcile(ctx, "")
@@ -211,6 +317,7 @@ func TestChannelModelSync(t *testing.T) {
 	count(&model.ChannelModelBinding{}, 1)
 	count(&model.Ability{}, 2)
 	count(&model.Model{}, 1)
+	require.Equal(t, limited, list(t, "default", nil))
 	again, err := mirror().Reconcile(ctx, "")
 	require.NoError(t, err)
 	require.Empty(t, again.Removed)
@@ -305,4 +412,36 @@ func TestChannelModelSyncXiaolongbaoReplacement(t *testing.T) {
 	other := model.Channel{Type: constant.ChannelTypeNewAPI, Models: "probe-a", Name: "unrelated"}
 	require.NoError(t, db.Create(&other).Error)
 	require.NotEmpty(t, reconcile("").Conflicts)
+}
+
+func TestChannelModelSyncLegacyBindingMigration(t *testing.T) {
+	setupTaskPluginControllerTest(t)
+	db := model.DB
+	conn, err := db.DB()
+	require.NoError(t, err)
+	conn.SetMaxOpenConns(1)
+	t.Cleanup(func() { conn.Close() })
+	type legacyBinding struct {
+		Alias           string `gorm:"size:128;primaryKey"`
+		ChannelID       int    `gorm:"not null;index"`
+		PluginKey       string `gorm:"size:128;not null"`
+		UpstreamID      string `gorm:"size:255;not null"`
+		BillingExpr     string `gorm:"type:text;not null"`
+		MetaID          int    `gorm:"not null"`
+		UsageHash       string `gorm:"size:64;not null"`
+		DescriptionHash string `gorm:"size:64;not null"`
+	}
+	const table = "channel_model_bindings"
+	require.NoError(t, db.Table(table).AutoMigrate(&legacyBinding{}))
+	old := legacyBinding{"public", 7, "probe", "private", "expr", 9, "usage", "description"}
+	require.NoError(t, db.Table(table).Create(&old).Error)
+	for range 2 {
+		require.NoError(t, db.AutoMigrate(&model.ChannelModelBinding{}))
+		var row model.ChannelModelBinding
+		require.NoError(t, db.First(&row).Error)
+		require.Empty(t, row.GenerationOptions)
+		require.Equal(t, old, legacyBinding{row.Alias, row.ChannelID, row.PluginKey, row.UpstreamID, row.BillingExpr, row.MetaID, row.UsageHash, row.DescriptionHash})
+		require.True(t, db.Migrator().HasIndex(&row, "ChannelID"))
+		require.Error(t, db.Create(&row).Error)
+	}
 }

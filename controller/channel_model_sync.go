@@ -212,6 +212,17 @@ func collectChannelModels(ctx context.Context, id int) (*model.ChannelModelSync,
 			return nil, errModelSync
 		}
 	}
+	// Check decoded choices, not escaped JSON. None may identify a private
+	// mapping, including another model from this catalog.
+	publicChoice := func(s string) bool { return !ids[s] && !strings.Contains(s, key) }
+	for i, item := range compiled.Items {
+		if options := item.GenerationOptions; options != nil {
+			raw, err := common.Marshal(options)
+			if err != nil || len(raw) > 65535 || !options.Valid(publicChoice) {
+				compiled.Items[i].GenerationOptions = nil
+			}
+		}
+	}
 	plan.MirrorCatalog = compiled.MirrorCatalog
 	plan.Items = compiled.Items
 	return plan, nil

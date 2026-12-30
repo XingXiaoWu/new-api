@@ -281,9 +281,20 @@ func ListModels(c *gin.Context, modelType int) {
 	if len(ownerGroups) > 0 {
 		ownerByModel = getPreferredModelOwners(userModelNames, ownerGroups)
 	}
-	userOpenAiModels := make([]dto.OpenAIModels, 0, len(userModelNames))
+	type listedModel struct {
+		dto.OpenAIModels
+		GenerationOptions *model.GenerationOptions `json:"generation_options,omitempty"`
+	}
+	var options map[string]*model.GenerationOptions
+	if modelType != constant.ChannelTypeAnthropic && modelType != constant.ChannelTypeGemini {
+		options = model.ModelGenerationOptions(userModelNames, ownerGroups)
+	}
+	userOpenAiModels := make([]listedModel, 0, len(userModelNames))
 	for _, modelName := range userModelNames {
-		userOpenAiModels = append(userOpenAiModels, buildOpenAIModel(modelName, ownerByModel))
+		userOpenAiModels = append(userOpenAiModels, listedModel{
+			OpenAIModels:      buildOpenAIModel(modelName, ownerByModel),
+			GenerationOptions: options[modelName],
+		})
 	}
 
 	switch modelType {
