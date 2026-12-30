@@ -19,21 +19,23 @@ import (
 // prices, they confer no price on another channel using the same plugin.
 // Alias ownership is exclusive because metadata is global by model name.
 type ChannelModelBinding struct {
-	Alias           string `gorm:"size:128;primaryKey"`
-	ChannelID       int    `gorm:"not null;index"`
-	PluginKey       string `gorm:"size:128;not null"`
-	UpstreamID      string `gorm:"size:255;not null"`
-	BillingExpr     string `gorm:"type:text;not null"`
-	MetaID          int    `gorm:"not null"`
-	UsageHash       string `gorm:"size:64;not null"`
-	DescriptionHash string `gorm:"size:64;not null"`
+	Alias             string `gorm:"size:128;primaryKey"`
+	ChannelID         int    `gorm:"not null;index"`
+	PluginKey         string `gorm:"size:128;not null"`
+	UpstreamID        string `gorm:"size:255;not null"`
+	BillingExpr       string `gorm:"type:text;not null"`
+	MetaID            int    `gorm:"not null"`
+	UsageHash         string `gorm:"size:64;not null"`
+	DescriptionHash   string `gorm:"size:64;not null"`
+	GenerationOptions string `gorm:"type:text"`
 }
 
 type ModelSyncItem struct {
-	Alias       string `json:"alias"`
-	UpstreamID  string `json:"upstream_id"`
-	BillingExpr string `json:"billing_expr"`
-	Description string `json:"description"`
+	Alias             string             `json:"alias"`
+	UpstreamID        string             `json:"upstream_id"`
+	BillingExpr       string             `json:"billing_expr"`
+	Description       string             `json:"description"`
+	GenerationOptions *GenerationOptions `json:"generation_options,omitempty"`
 }
 
 type ModelSyncPreview struct {
@@ -446,11 +448,19 @@ func (p *ChannelModelSync) write(tx *gorm.DB, ch *Channel, mapping map[string]st
 			changed = true
 		}
 		binding := ChannelModelBinding{ChannelID: ch.Id, PluginKey: p.plugin.Meta.Key, Alias: item.Alias, UpstreamID: item.UpstreamID, BillingExpr: item.BillingExpr, MetaID: meta.Id, DescriptionHash: hash, UsageHash: usageHash(p.plugin, item.UpstreamID, item.Alias)}
+		if item.GenerationOptions != nil {
+			raw, err := common.Marshal(item.GenerationOptions)
+			if err != nil || len(raw) > 65535 {
+				return false, ErrMetadataSyncConflict
+			}
+			binding.GenerationOptions = string(raw)
+		}
 		if bound && binding == old {
 			continue
 		}
 		if bound {
-			if err := tx.Model(&old).Updates(binding).Error; err != nil {
+			// Select zero values too: a later sync may withdraw the options.
+			if err := tx.Model(&old).Select("*").Omit("alias").Updates(binding).Error; err != nil {
 				return false, err
 			}
 		} else if err := tx.Create(&binding).Error; err != nil {

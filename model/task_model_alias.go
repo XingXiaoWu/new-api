@@ -23,12 +23,13 @@ type TaskAliasTarget struct {
 }
 
 type taskAliasView struct {
-	generation      uint64
-	expiresAt       time.Time
-	byFold          map[string]TaskAliasTarget
-	channelModels   map[string]struct{}
-	pricingBindings map[string][]string
-	channelPrices   map[string]ChannelModelBinding
+	generation        uint64
+	expiresAt         time.Time
+	byFold            map[string]TaskAliasTarget
+	channelModels     map[string]struct{}
+	pricingBindings   map[string][]string
+	channelPrices     map[string]ChannelModelBinding
+	generationOptions map[string]boundGenerationOptions
 }
 
 const taskAliasViewTTL = 60 * time.Second
@@ -171,6 +172,7 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 	owners := make(map[string]int)
 	routes := make(map[int]*jsplugin.LoadedPlugin)
 	mappings := make(map[int]map[string]string)
+	exposedModels := make(map[int]map[string]struct{})
 	drafts := make(map[string]*taskAliasDraft)
 	for i := range channels {
 		channel := &channels[i]
@@ -215,6 +217,9 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 		inModels := make(map[string]struct{})
 		for _, modelName := range channel.GetModels() {
 			inModels[modelName] = struct{}{}
+		}
+		if routes[channel.Id] != nil {
+			exposedModels[channel.Id] = inModels
 		}
 		for alias, mapped := range modelMap {
 			if mapped == "" {
@@ -292,11 +297,21 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 			return view
 		}
 		view.channelPrices = make(map[string]ChannelModelBinding)
+		view.generationOptions = make(map[string]boundGenerationOptions)
 		for _, b := range rows {
 			plugin := routes[b.ChannelID]
 			mapping := mappings[b.ChannelID]
-			if plugin != nil && owners[b.Alias] == b.ChannelID && mapping[b.UpstreamID] == "" && b.matches(plugin, mapping[b.Alias]) {
+			if plugin == nil || mapping[b.UpstreamID] != "" || !b.matches(plugin, mapping[b.Alias]) {
+				continue
+			}
+			if owners[b.Alias] == b.ChannelID {
 				view.channelPrices[b.Alias] = b
+			}
+			if _, listed := exposedModels[b.ChannelID][b.Alias]; listed && b.GenerationOptions != "" {
+				var options GenerationOptions
+				if common.UnmarshalJsonStr(b.GenerationOptions, &options) == nil && options.Valid(nil) {
+					view.generationOptions[b.Alias] = boundGenerationOptions{channelID: b.ChannelID, options: &options}
+				}
 			}
 		}
 	}

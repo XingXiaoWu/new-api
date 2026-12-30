@@ -9,7 +9,7 @@ export const meta = {
     en: "Waibibabu asynchronous image and video generation",
     zh: "歪比巴卜异步图片与视频生成",
   },
-  version: "1.8.4",
+  version: "1.8.5",
   artifactRedirectHosts: ["xiaolongbao.ltd"],
   requiredCapabilities: ["binary-uploads@1", "managed-polling@1", "admin-lookup@1"],
   author: { name: "QuantumNous" },
@@ -523,6 +523,28 @@ function syncVideoPrices(row, lines) {
   return unit;
 }
 
+// Project only public choices. Keep modes with missing dimensions in the list:
+// clients must not borrow another mode's options or infer them from prices.
+function generationOptions(row) {
+  const modes = row.modes.map((mode) => {
+    const result = { id: modeID(mode) };
+    for (const key of ["resolutions", "aspect_ratios"]) {
+      const values = mode[key] || mode.capabilities?.[key] || row[key];
+      if (Array.isArray(values) && values.length && values.every((v) => typeof v === "string" && v.trim()))
+        result[key] = [...new Set(values)];
+    }
+    const preferred = mode.default_resolution || row.default_resolution;
+    if (result.resolutions?.includes(preferred)) result.default_resolution = preferred;
+    if (row.type === "video" && result.resolutions) {
+      // syncVideoPrices has already checked each discrete duration list.
+      const durations = mode.durations || mode.capabilities?.durations;
+      result.durations = Object.fromEntries(result.resolutions.map((res) => [res, durations[res]]));
+    }
+    return result;
+  });
+  if (modes.some((mode) => mode.resolutions || mode.aspect_ratios)) return { type: row.type, modes };
+}
+
 function syncItem(entry, response, allocate) {
   const body = syncBody(response);
   const row = plainObject(body.data) || body;
@@ -557,7 +579,10 @@ function syncItem(entry, response, allocate) {
   if (params.length) lines.push([...new Set(params)].map((p) => "- " + p).join("\n"));
   if (options.size > 1) lines.push(syncTable(["生成模式", "参数与限制"], [...options].map(([p, names]) => [names.join("、"), p || "—"])));
   const alias = allocate({ ...entry, name: row.name, group }, unit);
-  return { alias, upstream_id: row.id, billing_expr: syncExpression, description: lines.join("\n\n") };
+  const item = { alias, upstream_id: row.id, billing_expr: syncExpression, description: lines.join("\n\n") };
+  const choices = generationOptions(row);
+  if (choices) item.generation_options = choices;
+  return item;
 }
 
 // Full catalog rows carry the same pricing and capabilities as the detail
@@ -896,8 +921,10 @@ const MAX_DETAIL_ENTRIES = 64;
 const MAX_DETAIL_CHARS = 32 * 1024;
 
 function modelDetail(checks, model, kind, path) {
-  const key = utils.sha256(JSON.stringify([checks.baseUrl, checks.apiKey, kind, model]));
-  const cached = detailCache.get(key);
+  // Confirmed mappings are UUIDs. A sync may run in another pooled runtime,
+  // so those submissions must always validate against fresh upstream details.
+  const key = checks.direct ? null : utils.sha256(JSON.stringify([checks.baseUrl, checks.apiKey, kind, model]));
+  const cached = key && detailCache.get(key);
   const hit = cached && Date.now() < cached.expiresAt;
   checks.steps.push("详情缓存" + (hit ? "命中" : cached ? "过期" : "未命中"));
   logPreflight(checks, "event=cache stage=模型详情 state=" + (hit ? "hit" : cached ? "expired" : "miss"));
@@ -906,6 +933,7 @@ function modelDetail(checks, model, kind, path) {
   const detail = lookup(checks, "模型详情", path);
   if (detail.id !== model || detail.type !== kind || !Array.isArray(detail.modes))
     throw preflightError(checks, "歪比巴卜[模型详情] 任务未提交：模型类型或 ID 不匹配，请检查渠道映射及图片/视频类型。");
+  if (!key) return detail;
   if (!detail.modes.length) {
     logPreflight(checks, "event=cache stage=模型详情 state=empty_modes");
     return detail;
