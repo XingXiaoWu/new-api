@@ -9,7 +9,7 @@ export const meta = {
     en: "Waibibabu asynchronous image and video generation",
     zh: "歪比巴卜异步图片与视频生成",
   },
-  version: "1.8.5",
+  version: "1.8.6",
   artifactRedirectHosts: ["xiaolongbao.ltd"],
   requiredCapabilities: ["binary-uploads@1", "managed-polling@1", "admin-lookup@1"],
   author: { name: "QuantumNous" },
@@ -1034,6 +1034,7 @@ export function parseSubmitResponse(ctx, resp) {
     ctx.files?.length && !body.status && !body.stage && !body.error ? { id: taskId } : { status: parsed.status, stage: parsed.state.pauseStage || undefined };
   const result = { taskId, taskData, state: parsed.state };
   if (parsed.status === "FAILURE") {
+    Object.assign(taskData, parsed.taskData);
     result.immediate = { status: "FAILURE", reason: parsed.reason, progress: "100%" };
   } else if (parsed.status === "SUCCESS" && actionKind(ctx.action) === "video") {
     const facts = extractUsageOnComplete({ state: parsed.state, action: ctx.action }, parsed, body);
@@ -1093,9 +1094,41 @@ export function buildQueryRequest(ctx) {
   };
 }
 
-// Never relay provider text, including failure reasons saved by older versions.
+// Only recognized content rejections can carry user-facing advice. Treat saved
+// snapshots as untrusted too: older versions may contain raw provider data.
+function copyrightError(value) {
+  const error = value.error;
+  const message = trimmed(typeof error === "string" ? error : error?.message) || trimmed(value.message);
+  const code = trimmed(error?.code) || trimmed(value.code) || message;
+  const audio = code === "AUDIO_COPYRIGHT_REJECTED";
+  if (!audio && code !== "COPYRIGHT_REJECTED") return null;
+  const fallback = audio
+    ? "歪比巴卜音频可能涉及版权限制，请移除音频或换用有授权的音频。"
+    : "歪比巴卜内容可能涉及版权限制，请修改提示词或换用有授权的素材。";
+  // Exclude identifiers, credentials, URLs, provider details and billing text.
+  const safe = message.length <= 300 && /版权|著作权/.test(message) &&
+    /^[\u4e00-\u9fff，。！？、；：“”‘’（） ,.!?]+$/.test(message) &&
+    !/小[笼籠]包|密钥|令牌|凭据|账号|账户|渠道|上游|积分|扣款|退款/.test(message);
+  return { code, message: safe ? message : fallback };
+}
+
+// Provider credits are not gateway quota. Keep the explicit receipt separate
+// from the public error and never use it as a billing or refund instruction.
+function upstreamSettlement(value) {
+  if (typeof value.refunded !== "boolean") return null;
+  const receipt = { refunded: value.refunded };
+  if (value.refunded === true) {
+    if (Number.isFinite(value.refunded_credits) && value.refunded_credits >= 0) receipt.refunded_credits = value.refunded_credits;
+    if (typeof value.settlement_code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(value.settlement_code))
+      receipt.settlement_code = value.settlement_code;
+  }
+  return receipt;
+}
+
 function taskError(value, httpStatus) {
   const error = value.error;
+  const rejection = copyrightError(value);
+  if (rejection && httpStatus !== 401 && httpStatus !== 403) return rejection.message;
   const detail = [value.code, error?.code, typeof error === "string" ? error : error?.message, value.message, value.status]
     .filter((item) => typeof item === "string").join(" ");
   if (httpStatus === 401 || /invalid_api_key|unauthorized|鉴权/i.test(detail)) return "歪比巴卜服务鉴权失败，请联系管理员。";
@@ -1178,7 +1211,10 @@ function parseResult(ctx, body, response, canRefresh) {
   };
   const code = value.error?.code || value.code || value.error;
   const creditError = response?.status === 402 || code === "INSUFFICIENT_CREDITS" || code === "API_PRICING_UNAVAILABLE";
-  const status = terminalStatuses[terminal] || (creditError || (!raw && value.error) ? "FAILURE" : statuses[raw]);
+  // A failed lookup is not a failed generation. Keep polling the original ID
+  // unless the service actually reported a terminal task state.
+  const rejected = !raw && (copyrightError(value) || (!canRefresh && value.error));
+  const status = terminalStatuses[terminal] || (creditError || rejected ? "FAILURE" : statuses[raw]);
   if (!status) return { status: "UNKNOWN", state: ctx.state || {}, reason: "歪比巴卜任务状态暂时无法识别，请稍后查询。" };
   const headers = response?.headers || {};
   const retry = trimmed(headers[Object.keys(headers).find((key) => key.toLowerCase() === "retry-after")]);
@@ -1205,7 +1241,12 @@ function parseResult(ctx, body, response, canRefresh) {
     if (Number.isFinite(progress) && progress >= 0 && progress <= 100) result.progress = progress + "%";
   }
   if (status === "FAILURE") {
-    result.reason = taskError(value, response?.status);
+    const rejection = copyrightError(value);
+    if (rejection) taskData.error = rejection;
+    if (value.retryable === false || value.error?.retryable === false) taskData.retryable = false;
+    const settlement = upstreamSettlement(value);
+    if (settlement) taskData.upstream_settlement = settlement;
+    result.reason = taskError(value, response?.status ?? response?.statusCode);
   }
   return result;
 }
@@ -1310,7 +1351,10 @@ export const protocols = {
         const url = link ? link.signed_download_url : trimmed(artifacts.video?.url);
         if (url) output.url = url;
       }
-      if (task.status === "FAILURE") output.error = { message: taskError({ message: task.fail_reason }), code: "task_failed" };
+      if (task.status === "FAILURE") {
+        output.error = copyrightError(data) || { message: taskError({ message: task.fail_reason }), code: "task_failed" };
+        if (data.retryable === false) output.error.retryable = false;
+      }
       return output;
     },
   },
