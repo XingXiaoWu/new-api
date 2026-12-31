@@ -2365,8 +2365,6 @@ func TestXiaolongbaoGateway(t *testing.T) {
 				return
 			}
 			fmt.Fprint(w, `{"credits_per_request":10,"charged":false}`)
-		case "/v1/balance":
-			fmt.Fprint(w, `{"available_credits":12345}`)
 		case "/v1/assets":
 			if rejectLast.Load() && r.Body == gif {
 				w.WriteHeader(http.StatusBadRequest)
@@ -2424,12 +2422,30 @@ func TestXiaolongbaoGateway(t *testing.T) {
 	assert.Equal(t, task.TaskID, gjson.Get(out.body, "id").String(), out.body)
 	assert.Equal(t, "requires_review", gjson.Get(out.body, "stage").String(), out.body)
 	assert.Equal(t, "requires_review", service.PluginPollSchedule(&task).PauseStage)
-	require.Len(t, h.upstream.captured(), 6)
+	// The vendor checks balance at submission; only model detail and quote precede uploads.
+	requestSequence := func(requests []capturedRequest) []string {
+		var sequence []string
+		for _, request := range requests {
+			sequence = append(sequence, request.Method+" "+request.URL)
+		}
+		return sequence
+	}
+	frames := []string{
+		"GET /v1/models/" + id,
+		"GET /v1/models/" + id + "/quote?mode=first_last_frame&resolution=720p&seconds=5",
+		"POST /v1/assets?type=image%2Fpng",
+		"POST /v1/assets?type=image%2Fgif",
+	}
+	submitted := h.upstream.captured()
+	require.Equal(t, append(frames, "POST /v1/videos"), requestSequence(submitted))
+	assert.Equal(t, png, submitted[2].Body)
+	assert.Equal(t, gif, submitted[3].Body)
+	assert.JSONEq(t, `{"model":"`+id+`","mode":"first_last_frame","prompt":"frames","resolution":"720p","aspect_ratio":"16:9","seconds":5,"asset_ids":["first","last"]}`, submitted[4].Body)
 	poll := func() {
 		require.NoError(t, service.UpdateVideoTasks(t.Context(), task.Platform, map[int][]string{ch.Id: {"upstream-id"}}, map[string]*model.Task{"upstream-id": &task}))
 	}
 	poll()
-	require.Len(t, h.upstream.captured(), 6)
+	require.Len(t, h.upstream.captured(), len(submitted))
 	var state map[string]any
 	require.NoError(t, common.Unmarshal(task.PrivateData.PluginState, &state))
 	state["nextPollAt"] = 0
@@ -2458,7 +2474,12 @@ func TestXiaolongbaoGateway(t *testing.T) {
 			assert.Equal(t, "movie", string(data))
 		}
 	}
-	require.Len(t, h.upstream.captured(), 9)
+	completed := h.upstream.captured()
+	require.Equal(t, []string{
+		"GET /v1/tasks/upstream-id",
+		"GET /v1/videos/upstream-id/download-url",
+		"GET /v1/videos/upstream-id/content",
+	}, requestSequence(completed[len(submitted):]))
 
 	other := model.User{Username: "other-owner", AffCode: "other", Status: common.UserStatusEnabled, Group: "default", Quota: 10000}
 	require.NoError(t, model.DB.Create(&other).Error)
@@ -2476,23 +2497,24 @@ func TestXiaolongbaoGateway(t *testing.T) {
 		}
 		assert.Equal(t, want, resp.StatusCode, path)
 	}
-	require.Len(t, h.upstream.captured(), 9)
+	require.Len(t, h.upstream.captured(), len(completed))
 
 	rejectLast.Store(true)
 	out = h.send(t, "/v1/videos", mw.FormDataContentType(), buf.String())
 	rejectLast.Store(false)
 	assert.Equal(t, http.StatusBadGateway, out.status, out.body)
 	assert.Zero(t, out.quota)
-	failed := h.upstream.captured()[9:]
-	require.Len(t, failed, 5)
-	assert.Equal(t, gif, failed[4].Body)
+	failed := h.upstream.captured()[len(completed):]
+	require.Equal(t, frames, requestSequence(failed))
+	assert.Equal(t, png, failed[2].Body)
+	assert.Equal(t, gif, failed[3].Body)
 	assert.Empty(t, requestsTo(failed, "/v1/videos"))
 
 	out = h.send(t, "/v1/videos", "application/json", `{"model":"`+id+`","prompt":"reject","mode":"first_last_frame","asset_ids":["first","last"]}`)
 	require.Equal(t, http.StatusOK, out.status, out.body)
 	assert.Zero(t, out.quota)
 	assert.Equal(t, "failed", gjson.Get(out.body, "status").String())
-	assert.Equal(t, "Upstream credit or pricing error", gjson.Get(out.body, "error.message").String())
+	assert.Equal(t, "歪比巴卜服务积分或报价异常，请联系管理员。", gjson.Get(out.body, "error.message").String())
 	assert.NotContains(t, out.body, "12345")
 	assert.NotContains(t, out.body, "requires_review")
 	assert.Len(t, requestsTo(h.upstream.captured(), "/v1/videos"), 2)

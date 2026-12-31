@@ -896,6 +896,8 @@ export function extractUsage() { return {seconds:2}; }
 }
 
 func TestRelayTaskSubmitXiaolongbaoAssets(t *testing.T) {
+	database := setupRelayChannelDB(t)
+	require.NoError(t, database.AutoMigrate(&model.ChannelModelBinding{}))
 	service.InitHttpClient()
 	saveBillingConfig(t)
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
@@ -913,7 +915,10 @@ func TestRelayTaskSubmitXiaolongbaoAssets(t *testing.T) {
 	type file struct{ mime, raw string }
 	png := file{"image/png", "\x89PNG\r\n\x1a\nfirst"}
 	last := file{"image/png", "\x89PNG\r\n\x1a\nlast"}
-	mp4 := file{"video/mp4", "\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp42"}
+	// Movie header: 7,000 ticks at 1,000 ticks per second for the reference quote.
+	mp4 := file{"video/mp4", "\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp42" +
+		"\x00\x00\x00\x74moov\x00\x00\x00\x6cmvhd" + strings.Repeat("\x00", 12) +
+		"\x00\x00\x03\xe8\x00\x00\x1b\x58" + strings.Repeat("\x00", 80)}
 	wav := file{"audio/wav", "RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"}
 	m4a := file{"audio/mp4", "\x00\x00\x00\x18ftypM4A \x00\x00\x02\x00M4A isom"}
 	// Short EBML elements; the segment has unknown size, as in streamed WebM.
@@ -1032,6 +1037,9 @@ func TestRelayTaskSubmitXiaolongbaoAssets(t *testing.T) {
 					}
 					io.WriteString(w, `{"id":"`+mapped+`","type":"`+kind+`","modes":`+modes+`,"max_reference_images":`+map[bool]string{true: "1", false: "2"}[tc.image]+`}`)
 				case root + "models/" + mapped + "/quote":
+					if len(tc.files) > 1 && tc.files[1] == mp4 {
+						assert.Equal(t, "7", r.URL.Query().Get("reference_seconds"))
+					}
 					io.WriteString(w, `{"credits_per_request":10}`)
 				case root + "balance":
 					io.WriteString(w, `{"available_credits":100}`)

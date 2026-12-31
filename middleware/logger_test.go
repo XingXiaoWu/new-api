@@ -2,11 +2,14 @@ package middleware
 
 import (
 	"bytes"
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
@@ -61,16 +64,23 @@ func TestSetUpLoggerMasksQueryCredentials(t *testing.T) {
 }
 
 func TestAccessAndPanicLogsFollowLogRotation(t *testing.T) {
-	previousMode, previousWriter, previousErrorWriter := gin.Mode(), gin.DefaultWriter, gin.DefaultErrorWriter
-	previousLogDir := *common.LogDir
-	gin.SetMode(gin.TestMode)
-	*common.LogDir = t.TempDir()
-	t.Cleanup(func() {
-		gin.SetMode(previousMode)
-		gin.DefaultWriter, gin.DefaultErrorWriter = previousWriter, previousErrorWriter
-		*common.LogDir = previousLogDir
-	})
+	// SetupLogger owns a process-global file with no close API. Run both
+	// rotations in a child so the last file closes before the parent's
+	// TempDir cleanup, without replacing or closing the suite's writers.
+	const dirEnv = "NEW_API_TEST_ROTATION_DIR"
+	dir := os.Getenv(dirEnv)
+	if dir == "" {
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$", "-test.timeout=10s")
+		cmd.Env = append(os.Environ(), dirEnv+"="+t.TempDir())
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		return
+	}
 
+	gin.SetMode(gin.TestMode)
+	*common.LogDir = dir
 	logger.SetupLogger()
 	router := gin.New()
 	router.Use(PanicRecover())

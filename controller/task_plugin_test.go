@@ -901,12 +901,20 @@ func TestUploadTaskPluginStandaloneMediaVersions(t *testing.T) {
 	serving, ok := jsplugin.DefaultRegistry.Get(key)
 	require.True(t, ok)
 	require.Same(t, factory, serving)
-	updated := strings.NewReplacer(`version: "1.3.0"`, `version: "1.3.1"`, `"/v1/balance"`, `"/v2/credits"`).Replace(source)
-	for _, script := range []string{source, updated} {
-		response := postTaskPluginUpload(t, map[string]any{"source": script, "enabled": true})
-		require.Contains(t, response.Body.String(), `"success":true`)
-	}
-	for _, tc := range []struct{ version, path string }{{"1.3.1", "/v2/credits"}, {"1.3.0", "/v1/balance"}} {
+	response := postTaskPluginUpload(t, map[string]any{"source": source, "enabled": true})
+	require.Contains(t, response.Body.String(), `"success":true`)
+	conflicting := strings.ReplaceAll(source, `"/v1/balance"`, `"/v2/credits"`)
+	conflict := postTaskPluginUpload(t, map[string]any{"source": conflicting, "enabled": true})
+	require.Contains(t, conflict.Body.String(), `"success":false`)
+	require.Contains(t, conflict.Body.String(), "plugin key and version already exist with different source")
+
+	const updatedVersion = "9.9.9-standalone"
+	require.NotEqual(t, factory.Meta.Version, updatedVersion)
+	updated := strings.Replace(conflicting, fmt.Sprintf(`version: %q`, factory.Meta.Version), fmt.Sprintf(`version: %q`, updatedVersion), 1)
+	require.True(t, updated != conflicting, "factory version declaration was not replaced")
+	response = postTaskPluginUpload(t, map[string]any{"source": updated, "enabled": true})
+	require.Contains(t, response.Body.String(), `"success":true`)
+	for _, tc := range []struct{ version, path string }{{updatedVersion, "/v2/credits"}, {factory.Meta.Version, "/v1/balance"}} {
 		recorder := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(recorder)
 		c.Params = gin.Params{{Key: "key", Value: key}}
@@ -917,6 +925,7 @@ func TestUploadTaskPluginStandaloneMediaVersions(t *testing.T) {
 		plugin, ok := jsplugin.DefaultRegistry.Get(key)
 		require.True(t, ok)
 		require.NotSame(t, factory, plugin)
+		assert.Equal(t, tc.version, plugin.Meta.Version)
 		var lookup struct {
 			Path string `json:"path"`
 		}

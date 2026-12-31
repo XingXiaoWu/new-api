@@ -826,6 +826,15 @@ type releasedAuditLog struct {
 
 func (releasedAuditLog) TableName() string { return "logs" }
 
+// Capture the owned pool now: the next InitDB replaces model.DB, and
+// Windows cannot remove the temporary database until every pool is closed.
+func cleanupAuditSQLitePool(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	pool, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, pool.Close()) })
+}
+
 // External tests create a new database per case on a loopback-only disposable
 // instance. They never drop databases or tables supplied through an environment variable.
 func newAuditTestDatabase(t *testing.T, kind, dsn string) (*gorm.DB, string) {
@@ -834,6 +843,7 @@ func newAuditTestDatabase(t *testing.T, kind, dsn string) (*gorm.DB, string) {
 		path := t.TempDir() + "/audit.db"
 		db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
 		require.NoError(t, err)
+		cleanupAuditSQLitePool(t, db)
 		return db, path
 	}
 	require.NotEmpty(t, dsn)
@@ -1075,7 +1085,13 @@ func TestAuditDatabaseMatrix(t *testing.T) {
 						require.NoError(t, db.Create(&releasedAuditLog{UserId: 1, Type: model.LogTypeLogin, Content: "historical login", CreatedAt: 100, RequestId: "legacy-request"}).Error)
 					}
 					for range 2 {
-						require.NoError(t, model.InitDB())
+						previous := model.DB
+						err := model.InitDB()
+						if tc.name == "sqlite" && model.DB != previous {
+							// LOG_SQL_DSN is empty, so InitLogDB aliases this pool.
+							cleanupAuditSQLitePool(t, model.DB)
+						}
+						require.NoError(t, err)
 						require.NoError(t, model.InitLogDB())
 					}
 					if !upgrade {
