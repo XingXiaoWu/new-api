@@ -23,6 +23,7 @@ import { useTranslation } from 'react-i18next'
 import { CopyButton } from '@/components/copy-button'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardFooter, CardHeader } from '@/components/ui/card'
+import { Markdown } from '@/components/ui/markdown'
 import { getLobeIcon } from '@/lib/lobe-icon'
 import { cn } from '@/lib/utils'
 import { useSystemConfigStore } from '@/stores/system-config-store'
@@ -308,9 +309,15 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
       </CardHeader>
       <CardContent className='flex flex-1 flex-col gap-3'>
         <div className='flex min-w-0 flex-col gap-1.5'>
-          <p className='text-muted-foreground line-clamp-2 text-[13px] leading-5 break-words'>
-            {props.model.description || t('No description available.')}
-          </p>
+          {props.model.description?.trim() ? (
+            <Markdown className='text-muted-foreground max-h-40 min-w-0 overflow-auto text-[13px] leading-5 [&_table]:my-2 [&_td]:px-2 [&_td]:py-1 [&_th]:px-2 [&_th]:py-1'>
+              {props.model.description}
+            </Markdown>
+          ) : (
+            <p className='text-muted-foreground text-[13px] leading-5'>
+              {t('No description available.')}
+            </p>
+          )}
           <ModelRemark remark={props.model.remark} compact />
           {tags.length > 0 && (
             <div

@@ -88,6 +88,26 @@ afterEach(() => {
 })
 
 describe('model cards', () => {
+  it('renders sanitized Markdown and pricing tables directly on the card', () => {
+    const description = [
+      '**Video prices**',
+      '',
+      '| Resolution | Price |',
+      '| --- | --- |',
+      '| 1080p | $0.50 |',
+      '',
+      '<script>alert(1)</script>',
+    ].join('\n')
+    const { container } = render(
+      <ModelCard model={pricingModel({ description })} onClick={vi.fn()} />
+    )
+    expect(screen.getByText('Video prices').tagName).toBe('STRONG')
+    const table = within(screen.getByRole('table'))
+    expect(table.getByRole('columnheader', { name: 'Price' })).toBeVisible()
+    expect(table.getByRole('cell', { name: '$0.50' })).toBeVisible()
+    expect(container.querySelector('script')).toBeNull()
+  })
+
   it('renders formatted remarks safely and hides blank ones', () => {
     const card = (remark?: string) => (
       <ModelCard model={pricingModel({ remark })} onClick={vi.fn()} />
