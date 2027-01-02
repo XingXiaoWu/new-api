@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strings"
 	"testing"
@@ -665,16 +666,15 @@ func xlbSyncInputs(t *testing.T, plugin *jsplugin.LoadedPlugin, catalog xlbSyncC
 		return result["requests"].([]any)
 	}
 	lists := call(map[string]any{"stage": "list"})
-	require.Equal(t, []any{map[string]any{"path": "/v1/models?type=image"}, map[string]any{"path": "/v1/models?type=video"}}, lists)
+	require.Equal(t, []any{map[string]any{"path": "/v1/models?type=video"}}, lists)
 	byPath := map[string]any{}
-	for i, kind := range []string{"image", "video"} {
-		var rows []any
-		for _, model := range catalog[kind] {
-			rows = append(rows, map[string]any{"id": model["id"], "name": model["name"], "type": kind})
-			byPath["/v1/models/"+model["id"].(string)] = model
-		}
-		lists[i] = map[string]any{"status": 200, "body": map[string]any{"data": rows}}
+	const kind = "video"
+	var rows []any
+	for _, model := range catalog[kind] {
+		rows = append(rows, map[string]any{"id": model["id"], "name": model["name"], "type": kind})
+		byPath["/v1/models/"+model["id"].(string)] = model
 	}
+	lists[0] = map[string]any{"status": 200, "body": map[string]any{"data": rows}}
 	details := call(map[string]any{"stage": "details", "lists": lists})
 	require.Len(t, details, len(byPath))
 	last := ""
@@ -701,20 +701,15 @@ func TestXiaolongbaoModelSync(t *testing.T) {
 	}
 	first := compile(xlbSyncInputs(t, plugin, catalog))
 	items := first["items"].([]any)
-	require.Len(t, items, 5)
+	require.Len(t, items, 3)
 	aliases := map[string]string{}
 	descriptions := map[string]string{}
 	for _, item := range items {
 		row := item.(map[string]any)
 		alias := row["alias"].(string)
-		if alias == "次-seedream-5.5-图片-1" {
-			// The only size here is a pixel pair, not a resolution tier.
-			require.Len(t, row, 4)
-			assert.NotContains(t, row, "generation_options")
-		} else {
-			require.Len(t, row, 5)
-			require.Contains(t, row, "generation_options")
-		}
+		require.Len(t, row, 5)
+		require.Contains(t, row, "generation_options")
+		require.Equal(t, "video", row["generation_options"].(map[string]any)["type"])
 		if alias == "秒-muse-标准-1" {
 			raw, err := common.Marshal(row["generation_options"])
 			require.NoError(t, err)
@@ -730,26 +725,22 @@ func TestXiaolongbaoModelSync(t *testing.T) {
 		}
 	}
 	assert.Equal(t, map[string]string{
-		"次-sd2.6-满血-1":         "671e7cca-513f-4cd4-afe3-bec4c8821699",
-		"次-seedream-5.5-图片-1":  "cd71f58a-b962-42ab-b06b-61af2c60a8fc",
-		"秒-kling-标准-1":         "0cdd898e-ffde-4ffb-8e52-dc4a975e33f6",
-		"秒-muse-标准-1":          "37f0c686-57c6-4a92-969e-f6505627ef53",
-		"次-gpt-image-2.6-图片-1": "bd71a54c-f055-4713-ab29-79b5bedffea3",
+		"次-sd2.6-满血-1": "671e7cca-513f-4cd4-afe3-bec4c8821699",
+		"秒-kling-标准-1": "0cdd898e-ffde-4ffb-8e52-dc4a975e33f6",
+		"秒-muse-标准-1":  "37f0c686-57c6-4a92-969e-f6505627ef53",
 	}, aliases)
 	for alias, want := range map[string][]string{
-		"次-sd2.6-满血-1":         {"画幅：16:9", "| 720p | 5、10 | 6.24 |"},
-		"次-seedream-5.5-图片-1":  {"参考图生成", "1024x1024", "参考图上限：2", "0.036 元/次"},
-		"次-gpt-image-2.6-图片-1": {"| 4k | 0.06 |", "| hd | 0.012 |"},
-		"秒-kling-标准-1":         {"0.2112 元/秒", "视频时长另计", "最长10 秒", "| 480p | 5 | 1.056 |"},
-		"秒-muse-标准-1":          {"0.60 元/次 + 0.06 元/秒", "| 720p | 5 | 0.90 |"},
+		"次-sd2.6-满血-1": {"画幅：16:9", "| 720p | 5、10 | 6.24 |"},
+		"秒-kling-标准-1": {"0.2112 元/秒", "视频时长另计", "最长10 秒", "| 480p | 5 | 1.056 |"},
+		"秒-muse-标准-1":  {"0.60 元/次 + 0.06 元/秒", "| 720p | 5 | 0.90 |"},
 	} {
 		for _, s := range want {
 			assert.Contains(t, descriptions[alias], s)
 		}
 	}
 
-	images := catalog["image"]
-	images[0], images[1] = images[1], images[0]
+	videos := catalog["video"]
+	videos[0], videos[1] = videos[1], videos[0]
 	reordered := xlbSyncInputs(t, plugin, catalog)
 	assert.Equal(t, first, compile(reordered))
 	previous := map[string]any{}
@@ -760,13 +751,16 @@ func TestXiaolongbaoModelSync(t *testing.T) {
 	assert.Equal(t, first, compile(reordered))
 
 	// A new lower UUID must not displace existing aliases or reuse a retired number.
-	previous["11223344-1111-2222-3333-444455556666"] = "次-seedream-5.5-图片-4"
-	catalog["image"] = append(images, map[string]any{"id": "00000000-1111-2222-3333-444455556666", "name": "Seedream 5.5", "type": "image", "modes": []any{"text"}, "credit_price": 1})
+	previous["11223344-1111-2222-3333-444455556666"] = "秒-muse-标准-4"
+	previous[catalog["image"][0]["id"].(string)] = "次-seedream-5.5-图片-1"
+	addedVideo := maps.Clone(videos[0])
+	addedVideo["id"] = "00000000-1111-2222-3333-444455556666"
+	catalog["video"] = append(videos, addedVideo)
 	added := xlbSyncInputs(t, plugin, catalog)
 	added["previous"] = previous
 	updated := compile(added)["items"].([]any)
-	require.Len(t, updated, 6)
-	assert.Equal(t, "次-seedream-5.5-图片-5", updated[0].(map[string]any)["alias"])
+	require.Len(t, updated, 4)
+	assert.Equal(t, "秒-muse-标准-5", updated[0].(map[string]any)["alias"])
 	assert.Equal(t, items, updated[1:])
 }
 
@@ -776,9 +770,10 @@ func TestXiaolongbaoModelSyncLargeCatalog(t *testing.T) {
 	require.NoError(t, common.Unmarshal([]byte(xlbSyncFixture), &catalog))
 	// More details than one normal relay request chain could retrieve.
 	for n := 40; n > 0; n-- {
-		catalog["image"] = append(catalog["image"], map[string]any{
-			"id": fmt.Sprintf("00000000-0000-0000-0000-%012d", n), "type": "image", "name": "Same", "modes": []any{"text"}, "credit_price": 1,
-		})
+		video := maps.Clone(catalog["video"][1])
+		video["id"] = fmt.Sprintf("00000000-0000-0000-0000-%012d", n)
+		video["group"] = map[string]any{"name": "Same"}
+		catalog["video"] = append(catalog["video"], video)
 	}
 	mode := catalog["video"][0]["modes"].([]any)[0].(map[string]any)
 	mode["durations"] = map[string]any{"720p": []any{5, 6, 7, 8}}
@@ -786,9 +781,9 @@ func TestXiaolongbaoModelSyncLargeCatalog(t *testing.T) {
 	inputs := xlbSyncInputs(t, plugin, catalog)
 	result := callXiaolongbao(t, plugin, []string{"modelSync"}, inputs)
 	items := result["items"].([]any)
-	require.Len(t, items, 45)
+	require.Len(t, items, 43)
 	for i := range 40 {
-		assert.Equal(t, fmt.Sprintf("次-same-图片-%d", i+1), items[i].(map[string]any)["alias"])
+		assert.Equal(t, fmt.Sprintf("秒-same-标准-%d", i+1), items[i].(map[string]any)["alias"])
 	}
 	assert.Contains(t, items[42].(map[string]any)["description"], "| 720p | 5 | 6.24 |\n| 720p | 6 | 6.48 |\n| 720p | 7 | 6.72 |\n| 720p | 8 | 6.96 |")
 }
@@ -802,7 +797,7 @@ func TestXiaolongbaoModelSyncRejectsIncompleteBatch(t *testing.T) {
 	for _, tc := range []string{
 		"empty list", "partial list", "list error", "invalid UUID", "duplicate UUID", "wrong list type",
 		"detail failure", "short batch", "detail error", "wrong detail ID", "wrong detail type", "missing name", "missing modes",
-		"missing image price", "incomplete image tiers", "missing duration total", "unknown unit", "conflicting units", "missing base price",
+		"missing duration total", "unknown unit", "conflicting units", "missing base price",
 		"missing history", "conflicting aliases", "type drift", "unit drift",
 	} {
 		t.Run(tc, func(t *testing.T) {
@@ -814,7 +809,7 @@ func TestXiaolongbaoModelSyncRejectsIncompleteBatch(t *testing.T) {
 			first := rows[0].(map[string]any)
 			details := input["details"].([]any)
 			body := func(i int) map[string]any { return details[i].(map[string]any)["body"].(map[string]any) }
-			last := details[4].(map[string]any)
+			last := details[2].(map[string]any)
 			prev := input["previous"].(map[string]any)
 			if strings.HasPrefix(tc, "list ") || strings.HasSuffix(tc, "list") {
 				input["stage"] = "details"
@@ -823,7 +818,7 @@ func TestXiaolongbaoModelSyncRejectsIncompleteBatch(t *testing.T) {
 			case "empty list":
 				page["data"] = []any{}
 			case "partial list":
-				page["total"] = 3
+				page["total"] = 4
 			case "list error":
 				list["status"] = 503
 			case "invalid UUID":
@@ -831,26 +826,22 @@ func TestXiaolongbaoModelSyncRejectsIncompleteBatch(t *testing.T) {
 			case "duplicate UUID":
 				first["id"] = rows[1].(map[string]any)["id"]
 			case "wrong list type":
-				first["type"] = "video"
+				first["type"] = "image"
 			case "detail failure":
 				last["status"] = 401
 				last["body"] = map[string]any{"message": "private fixture"}
 			case "short batch":
-				input["details"] = details[:4]
+				input["details"] = details[:2]
 			case "detail error":
-				body(4)["error"] = "private fixture"
+				body(2)["error"] = "private fixture"
 			case "wrong detail ID":
-				body(4)["id"] = body(0)["id"]
+				body(2)["id"] = body(0)["id"]
 			case "wrong detail type":
-				body(4)["type"] = "video"
+				body(2)["type"] = "image"
 			case "missing name":
-				delete(body(4), "name")
+				delete(body(2), "name")
 			case "missing modes":
-				delete(body(4), "modes")
-			case "missing image price":
-				delete(body(4), "credit_price")
-			case "incomplete image tiers":
-				delete(body(3)["resolution_prices"].(map[string]any), "hd")
+				delete(body(2), "modes")
 			case "missing duration total":
 				body(2)["modes"].([]any)[0].(map[string]any)["prices"] = map[string]any{"720p": map[string]any{"5": 52}}
 			case "unknown unit":
@@ -865,7 +856,7 @@ func TestXiaolongbaoModelSyncRejectsIncompleteBatch(t *testing.T) {
 				prev[body(0)["id"].(string)] = "秒-old-标准-1"
 				prev[body(1)["id"].(string)] = "秒-old-标准-1"
 			case "type drift":
-				prev[body(4)["id"].(string)] = "次-old-标准-1"
+				prev[body(2)["id"].(string)] = "次-old-图片-1"
 			case "unit drift":
 				prev[body(2)["id"].(string)] = "秒-old-标准-1"
 			}
@@ -885,14 +876,11 @@ func TestXiaolongbaoSyncFullAndMixedCatalogs(t *testing.T) {
 		return callXiaolongbao(t, plugin, []string{"modelSync"}, ctx)
 	}
 	want := call(xlbSyncInputs(t, plugin, catalog))["items"]
-	lists := []any{}
-	for _, kind := range []string{"image", "video"} {
-		lists = append(lists, map[string]any{"status": 200, "body": map[string]any{"data": catalog[kind]}})
-	}
+	lists := []any{map[string]any{"status": 200, "body": map[string]any{"data": catalog["video"]}}}
 	stage := map[string]any{"stage": "details", "lists": lists}
 	plan := call(stage)
 	require.Empty(t, plan["requests"])
-	require.EqualValues(t, 5, plan["item_count"])
+	require.EqualValues(t, 3, plan["item_count"])
 	input := map[string]any{"stage": "compile", "lists": lists, "previous": map[string]any{}, "details": []any{}}
 	require.Equal(t, want, call(input)["items"])
 	original := catalog["video"][0]

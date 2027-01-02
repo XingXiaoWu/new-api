@@ -167,6 +167,29 @@ export async function getTaskPluginOptions(): Promise<TaskPluginOption[]> {
   )
 }
 
+const modelSyncSchedule = z.object({
+  enabled: z.boolean(),
+  interval_minutes: z.number().int().min(1).max(525600),
+})
+export type ModelSyncSchedule = z.infer<typeof modelSyncSchedule>
+
+export async function channelModelSyncSchedule(
+  channelId: number,
+  action: { signal: AbortSignal } | ModelSyncSchedule
+): Promise<ModelSyncSchedule> {
+  const path = `/api/channel/${channelId}/model_sync/schedule`
+  const response =
+    'signal' in action
+      ? await api.get(path, channelActionConfig({ signal: action.signal }))
+      : await api.put(path, action, channelActionConfig())
+  const payload = requireServerSuccess(response.data)
+  const result = modelSyncSchedule.safeParse(payload?.data)
+  if (payload?.success !== true || !result.success) {
+    throw new Error(t('Invalid response'))
+  }
+  return result.data
+}
+
 const modelSyncResult = z.object({
   removed: z.array(z.string()).optional(),
   repaired: z.array(z.string()).optional(),

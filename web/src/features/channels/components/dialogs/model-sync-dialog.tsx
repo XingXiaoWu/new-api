@@ -1,3 +1,4 @@
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 /*
 Copyright (C) 2023-2026 QuantumNous
 
@@ -16,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useId, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -25,13 +26,21 @@ import { EmptyState } from '@/components/empty-state'
 import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import { Markdown } from '@/components/ui/markdown'
+import { Switch } from '@/components/ui/switch'
 import { modelsQueryKeys } from '@/features/models/lib/query-keys'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 import { getServerErrorMessage } from '@/lib/server-error-message'
 
-import { syncChannelModels } from '../../api'
+import {
+  channelModelSyncSchedule,
+  syncChannelModels,
+  type ModelSyncSchedule,
+} from '../../api'
 import { channelsQueryKeys } from '../../lib'
 import type { Channel } from '../../types'
 
@@ -102,7 +111,7 @@ export function ModelSyncDialog(props: ModelSyncDialogProps) {
           )}
         </span>
       }
-      className='grid-cols-1 data-[size=default]:sm:max-w-2xl [&_button]:h-auto [&_button]:min-h-8 [&_button]:whitespace-normal'
+      className='max-h-[90dvh] grid-cols-1 overflow-y-auto data-[size=default]:sm:max-w-2xl [&_button]:h-auto [&_button]:min-h-8 [&_button]:whitespace-normal'
       confirmText={action}
       isLoading={apply.isPending}
       disabled={loading}
@@ -116,6 +125,7 @@ export function ModelSyncDialog(props: ModelSyncDialogProps) {
         void preview.refetch({ cancelRefetch: false })
       }}
     >
+      <ScheduleSettings key={id} id={id} disabled={apply.isPending} />
       {loading && <LoadingState />}
       {!loading && error && (
         <ErrorState
@@ -125,7 +135,7 @@ export function ModelSyncDialog(props: ModelSyncDialogProps) {
         />
       )}
       {!loading && !error && data && (
-        <div className='max-h-[52dvh] space-y-3 overflow-y-auto text-sm wrap-anywhere'>
+        <div className='max-h-[40dvh] space-y-3 overflow-y-auto text-sm wrap-anywhere'>
           {data.conflicts.length > 0 && (
             <Alert variant='destructive'>
               <AlertTitle>{t('Resolve conflicts before syncing.')}</AlertTitle>
@@ -196,5 +206,117 @@ export function ModelSyncDialog(props: ModelSyncDialogProps) {
         </div>
       )}
     </ConfirmDialog>
+  )
+}
+
+function ScheduleSettings({ id, disabled }: { id: number; disabled: boolean }) {
+  const { t } = useTranslation()
+  const client = useQueryClient()
+  const fieldId = useId()
+  const queryKey = ['channel-model-sync-schedule', id]
+  const schedule = useQuery({
+    queryKey,
+    queryFn: ({ signal }) => channelModelSyncSchedule(id, { signal }),
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    retry: false,
+    meta: { errorToast: false },
+  })
+  const [draft, setDraft] = useState<{ enabled: boolean; minutes: string }>()
+  const save = useMutation({
+    mutationFn: (settings: ModelSyncSchedule) =>
+      channelModelSyncSchedule(id, settings),
+    retry: false,
+    meta: { errorToast: false },
+    onSuccess: (value) => {
+      client.setQueryData(queryKey, value)
+      setDraft(undefined)
+      toast.success(t('Saved successfully'))
+    },
+    onError: (error) => toast.error(getServerErrorMessage(error)),
+  })
+  if (schedule.isPending) {
+    return <span className='text-sm'>{t('Loading...')}</span>
+  }
+  if (schedule.isError) {
+    return (
+      <div className='flex items-center gap-3 text-sm'>
+        {t('Failed to load settings')}
+        <Button
+          size='sm'
+          variant='outline'
+          onClick={() => void schedule.refetch()}
+        >
+          {t('Retry')}
+        </Button>
+      </div>
+    )
+  }
+  const saved = schedule.data
+  const enabled = draft?.enabled ?? saved.enabled
+  const minutes = draft?.minutes ?? String(saved.interval_minutes)
+  const interval = enabled ? Number(minutes) : saved.interval_minutes
+  const invalid =
+    !Number.isInteger(interval) || interval < 1 || interval > 525600
+  const changed =
+    enabled !== saved.enabled || interval !== saved.interval_minutes
+  const busy = disabled || save.isPending
+  return (
+    <div className='space-y-2 rounded-md border p-3 text-sm'>
+      <div className='flex flex-wrap items-center gap-3'>
+        <Label htmlFor={fieldId} className='me-auto'>
+          {t('Auto Sync Upstream Models')}
+        </Label>
+        <Switch
+          id={fieldId}
+          checked={enabled}
+          disabled={busy}
+          onCheckedChange={(checked) => setDraft({ enabled: checked, minutes })}
+        />
+        <Button
+          type='button'
+          variant='outline'
+          size='sm'
+          disabled={busy || !changed || invalid}
+          onClick={() => save.mutate({ enabled, interval_minutes: interval })}
+        >
+          {t('Save Settings')}
+        </Button>
+      </div>
+      {enabled && (
+        <>
+          <div className='flex flex-wrap items-center gap-2'>
+            <Label htmlFor={`${fieldId}-minutes`}>
+              {t('Sync interval (minutes)')}
+            </Label>
+            <Input
+              className='w-28'
+              id={`${fieldId}-minutes`}
+              type='number'
+              min={1}
+              max={525600}
+              step={1}
+              value={minutes}
+              aria-invalid={invalid}
+              disabled={busy}
+              onChange={(event) =>
+                setDraft({ enabled, minutes: event.target.value })
+              }
+            />
+            {invalid && (
+              <span role='alert' className='text-destructive'>
+                {t('Enter a whole number from 1 to 525600.')}
+              </span>
+            )}
+          </div>
+          <p className='text-muted-foreground text-xs'>
+            {t(
+              'After the first interval, sync automatically applies changes, including model removals.'
+            )}
+          </p>
+        </>
+      )}
+    </div>
   )
 }

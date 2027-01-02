@@ -438,6 +438,121 @@ func TestChannelModelSyncXiaolongbaoReplacement(t *testing.T) {
 	require.NotEmpty(t, reconcile("").Conflicts)
 }
 
+func TestChannelModelSyncSchedule(t *testing.T) {
+	setupTaskPluginControllerTest(t)
+	db := model.DB
+	conn, err := db.DB()
+	require.NoError(t, err)
+	conn.SetMaxOpenConns(1)
+	t.Cleanup(func() { model.InitChannelCache(); conn.Close() })
+	require.NoError(t, db.AutoMigrate(&model.Model{}, &model.Vendor{}, &model.ChannelModelBinding{}, &model.SystemTask{}, &model.SystemTaskLock{}))
+	const key = "scheduled-probe"
+	source := strings.Replace(taskPluginControllerTestSource(key, "1.0.0"), `fetchMode:`, `usageSchema:{quote_credits:{type:"number",unit:"credit"}}, fetchMode:`, 1) + syncProbe
+	_, err = jsplugin.DefaultRegistry.Register(source, jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { jsplugin.DefaultRegistry.Unregister(key) })
+	var empty atomic.Bool
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/list" {
+			calls.Add(1)
+			if empty.Load() {
+				fmt.Fprint(w, `{"ids":[]}`)
+				return
+			}
+			fmt.Fprint(w, `{"ids":["a"]}`)
+			return
+		}
+		fmt.Fprint(w, `{"id":"a","alias":"probe-a","text":"scheduled model"}`)
+	}))
+	defer server.Close()
+	setting := `{"task_plugin_key":"scheduled-probe"}`
+	ch := model.Channel{Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled, CreatedTime: 123, Key: "scheduled-test-secret", Name: "scheduled", Group: "default", BaseURL: &server.URL, Setting: &setting}
+	require.NoError(t, db.Create(&ch).Error)
+	require.NoError(t, db.AutoMigrate(&model.ChannelModelSyncSchedule{}))
+	ctx := t.Context()
+	request := func(body string, success bool) model.ChannelModelSyncSchedule {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Params = gin.Params{{Key: "id", Value: fmt.Sprint(ch.Id)}}
+		if body == "" {
+			c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+			GetChannelModelSyncSchedule(c)
+		} else {
+			c.Request = httptest.NewRequest(http.MethodPut, "/", strings.NewReader(body))
+			SetChannelModelSyncSchedule(c)
+		}
+		var res struct {
+			Success bool                           `json:"success"`
+			Data    model.ChannelModelSyncSchedule `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &res))
+		require.Equal(t, success, res.Success, rec.Body.String())
+		require.NotContains(t, rec.Body.String(), ch.Key)
+		return res.Data
+	}
+	require.Equal(t, model.ChannelModelSyncSchedule{IntervalMinutes: 60}, request("", true))
+	for _, bad := range []string{`{"interval_minutes":1}`, `{"enabled":true,"interval_minutes":0}`, `{"enabled":true,"interval_minutes":1.5}`, `{"enabled":true,"interval_minutes":525601}`} {
+		request(bad, false)
+	}
+	const enable = `{"enabled":true,"interval_minutes":9}`
+	const disable = `{"enabled":false,"interval_minutes":9}`
+	request(enable, true)
+	require.NoError(t, db.AutoMigrate(&model.ChannelModelSyncSchedule{}))
+	require.True(t, db.Migrator().HasIndex(&model.ChannelModelSyncSchedule{}, "NextRunAt"))
+	require.Equal(t, model.ChannelModelSyncSchedule{Enabled: true, IntervalMinutes: 9}, request("", true))
+	handler := channelModelSyncHandler{}
+	require.False(t, handler.Enabled())
+	require.Zero(t, calls.Load())
+	due := func() model.ChannelModelSyncSchedule {
+		t.Helper()
+		require.NoError(t, db.Model(&model.ChannelModelSyncSchedule{}).Where("channel_id = ?", ch.Id).Update("next_run_at", 1).Error)
+		rows, err := model.DueChannelModelSyncs(ctx, 10)
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		return rows[0]
+	}
+	stale := due()
+	require.NoError(t, db.Model(&ch).Update("status", common.ChannelStatusManuallyDisabled).Error)
+	require.False(t, handler.Enabled())
+	require.NoError(t, db.Model(&ch).Update("status", common.ChannelStatusEnabled).Error)
+	require.True(t, handler.Enabled())
+	task, err := model.CreateSystemTask(handler.Type(), nil, nil)
+	require.NoError(t, err)
+	task, ok, err := model.ClaimSystemTask(task.ID, handler.Type(), "test", common.GetTimestamp()+120)
+	require.NoError(t, err)
+	require.True(t, ok)
+	handler.Run(ctx, task, "test")
+	task, err = model.GetLatestSystemTask(handler.Type())
+	require.NoError(t, err)
+	require.Equal(t, model.SystemTaskStatusSucceeded, task.Status, task.Result)
+	require.False(t, handler.Enabled())
+	require.NoError(t, runScheduledModelSync(ctx, stale))
+	require.Equal(t, int32(1), calls.Load())
+	got, err := model.GetChannelById(ch.Id, true)
+	require.NoError(t, err)
+	require.Equal(t, "probe-a", got.Models)
+	empty.Store(true)
+	require.Error(t, runScheduledModelSync(ctx, due()))
+	require.False(t, handler.Enabled())
+	got, err = model.GetChannelById(ch.Id, true)
+	require.NoError(t, err)
+	require.Equal(t, "probe-a", got.Models)
+	empty.Store(false)
+	claimed := due()
+	ok, err = claimed.Claim(ctx)
+	require.NoError(t, err)
+	require.True(t, ok)
+	plan, err := collectChannelModels(ctx, ch.Id)
+	require.NoError(t, err)
+	request(disable, true)
+	require.ErrorIs(t, plan.ApplyScheduled(ctx, claimed), model.ErrMetadataSyncConflict)
+	require.False(t, handler.Enabled())
+	require.Equal(t, model.ChannelModelSyncSchedule{IntervalMinutes: 9}, request("", true))
+}
+
 func TestChannelModelSyncLegacyBindingMigration(t *testing.T) {
 	setupTaskPluginControllerTest(t)
 	db := model.DB

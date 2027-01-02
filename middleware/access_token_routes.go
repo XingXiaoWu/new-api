@@ -218,6 +218,8 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/channel/:id/key":                accessTokenScopeRule(service.AccessTokenScopeOf(authz.ChannelSecretView)),
 	"POST /api/channel/:id/model_sync/preview": accessTokenScopeRule(service.AccessTokenScopeOf(authz.ChannelSensitiveWrite)),
 	"POST /api/channel/:id/model_sync/apply":   accessTokenScopeRule(service.AccessTokenScopeOf(authz.ChannelSensitiveWrite)),
+	"GET /api/channel/:id/model_sync/schedule": accessTokenScopeRule(service.AccessTokenScopeOf(authz.ChannelSensitiveWrite)),
+	"PUT /api/channel/:id/model_sync/schedule": accessTokenScopeRule(service.AccessTokenScopeOf(authz.ChannelSensitiveWrite)),
 
 	// router/authz-router.go
 	"GET /api/authz/catalog": accessTokenScopeRule("user:read"),

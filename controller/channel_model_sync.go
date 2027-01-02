@@ -72,11 +72,23 @@ func modelSyncKey(channel *model.Channel) string {
 }
 
 func collectChannelModels(ctx context.Context, id int) (*model.ChannelModelSync, error) {
+	channel, settings, err := modelSyncChannel(id)
+	if err != nil {
+		return nil, err
+	}
+	return collectModelCatalog(ctx, channel, settings)
+}
+
+func modelSyncChannel(id int) (*model.Channel, dto.ChannelSettings, error) {
 	channel, err := model.GetChannelById(id, true)
 	var settings dto.ChannelSettings
-	if err != nil || channel.Type != constant.ChannelTypeTaskPlugin || channel.Setting == nil || common.UnmarshalJsonStr(*channel.Setting, &settings) != nil {
-		return nil, errModelSync
+	if err != nil || channel.Type != constant.ChannelTypeTaskPlugin || channel.Setting == nil || common.UnmarshalJsonStr(*channel.Setting, &settings) != nil || settings.TaskPluginKey == "" {
+		return nil, settings, errModelSync
 	}
+	return channel, settings, nil
+}
+
+func collectModelCatalog(ctx context.Context, channel *model.Channel, settings dto.ChannelSettings) (*model.ChannelModelSync, error) {
 	plugin, ok := jsplugin.DefaultRegistry.Generation().Get(settings.TaskPluginKey)
 	if !ok || !model.SupportsModelSync(ctx, plugin) {
 		return nil, errModelSync

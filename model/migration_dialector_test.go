@@ -84,6 +84,25 @@ func TestMigrationSchemaStability(t *testing.T) {
 			recorder := &migrationSQLRecorder{}
 			db = db.Session(&gorm.Session{Logger: recorder})
 
+			t.Run("channel_model_sync_schedule", func(t *testing.T) {
+				const table = "migration_model_sync_schedule_test"
+				require.False(t, db.Migrator().HasTable(table))
+				row := ChannelModelSyncSchedule{ChannelID: 7, ChannelCreatedAt: 100, PluginKey: "probe", Enabled: true, IntervalMinutes: 15, NextRunAt: 1000}
+				require.NoError(t, db.Table(table).AutoMigrate(&ChannelModelSyncSchedule{}))
+				t.Cleanup(func() { _ = db.Migrator().DropTable(table) })
+				require.NoError(t, db.Table(table).Create(&row).Error)
+				for range 2 {
+					recorder.reset()
+					require.NoError(t, db.Table(table).AutoMigrate(&ChannelModelSyncSchedule{}))
+					assert.Empty(t, recorder.schemaMutations())
+					var loaded ChannelModelSyncSchedule
+					require.NoError(t, db.Table(table).First(&loaded, row.ChannelID).Error)
+					require.Equal(t, row, loaded)
+					require.True(t, db.Table(table).Migrator().HasIndex(&ChannelModelSyncSchedule{}, "NextRunAt"))
+					require.Error(t, db.Table(table).Create(&row).Error)
+				}
+			})
+
 			t.Run("identity_and_indexes", func(t *testing.T) {
 				const table = "migration_identity_test"
 				t.Cleanup(func() { _ = db.Migrator().DropTable(table) })

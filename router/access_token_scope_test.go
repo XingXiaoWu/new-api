@@ -82,6 +82,8 @@ var accessTokenExemptRoutes = []string{
 var accessTokenHelperRoutes = map[string]authz.Permission{
 	"POST /api/channel/:id/model_sync/preview": authz.ChannelSensitiveWrite,
 	"POST /api/channel/:id/model_sync/apply":   authz.ChannelSensitiveWrite,
+	"GET /api/channel/:id/model_sync/schedule": authz.ChannelSensitiveWrite,
+	"PUT /api/channel/:id/model_sync/schedule": authz.ChannelSensitiveWrite,
 	"GET /api/task_plugin_options":             authz.TaskPluginBind,
 	"GET /api/audit":                           authz.AuditRead,
 }

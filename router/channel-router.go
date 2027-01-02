@@ -43,6 +43,8 @@ func registerChannelRoutes(apiRouter *gin.RouterGroup) {
 
 	channelRoute.POST("/:id/model_sync/preview", middleware.RootAuth(), middleware.CriticalRateLimit(), middleware.DisableCache(), controller.PreviewChannelModelSync)
 	channelRoute.POST("/:id/model_sync/apply", middleware.RootAuth(), middleware.CriticalRateLimit(), middleware.DisableCache(), controller.ApplyChannelModelSync)
+	channelRoute.GET("/:id/model_sync/schedule", middleware.RootAuth(), middleware.CriticalRateLimit(), middleware.DisableCache(), controller.GetChannelModelSyncSchedule)
+	channelRoute.PUT("/:id/model_sync/schedule", middleware.RootAuth(), middleware.CriticalRateLimit(), middleware.DisableCache(), controller.SetChannelModelSyncSchedule)
 
 	channelRoute.POST("/:id/key",
 		middleware.RootAuth(),

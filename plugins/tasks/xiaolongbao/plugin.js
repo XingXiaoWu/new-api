@@ -9,7 +9,7 @@ export const meta = {
     en: "Waibibabu asynchronous image and video generation",
     zh: "歪比巴卜异步图片与视频生成",
   },
-  version: "1.8.6",
+  version: "1.8.7",
   artifactRedirectHosts: ["xiaolongbao.ltd"],
   requiredCapabilities: ["binary-uploads@1", "managed-polling@1", "admin-lookup@1"],
   author: { name: "QuantumNous" },
@@ -303,7 +303,7 @@ export function convertResponse(ctx, response) {
 // Optional model-sync@1. The host pins the channel and plugin version, performs
 // authenticated GETs and passes {status, body} responses back in request order.
 // Unlike convertResponse, synchronization must never skip a malformed entry.
-const syncTypes = ["image", "video"];
+const syncTypes = ["video"];
 const syncExpression = 'tier("request", u("quote_credits") * 0.12 / 7.3)';
 
 function syncBody(response) {
@@ -332,12 +332,10 @@ function syncCatalog(lists) {
 
 // Keep the catalog compiler's NFKC and family rules, but never pin a vendor UUID.
 function syncFamily(row) {
-  const image = row.type === "image";
-  let series = (image ? row.name : row.group?.name || row.name).normalize("NFKC").trim().toLowerCase()
+  let series = (row.group?.name || row.name).normalize("NFKC").trim().toLowerCase()
     .replace(/^((高?性价比|特惠|特价)[·\s-]*)+|\(一次生成\d+张\)$|[·\s-]*(高?性价比|特惠|特价)$/g, "")
     .replace(/[^a-z0-9.\u3400-\u9fff]+/g, "-").replace(/^[-.]+|[-.]+$/g, "");
   if (!series) throw new Error("缺少可用的模型系列名");
-  if (image) return series + "-图片";
   const match = /^seedance-(2\.[056])(?:-(fast|flash))?$/.exec(series);
   if (match) {
     const variant = trimmed(row.group?.variant_name).toLowerCase();
@@ -364,7 +362,7 @@ function syncAliasAllocator(previous, reserved) {
   return (row, unit) => {
     const alias = previous[row.id];
     if (alias) {
-      if (!alias.startsWith(unit + "-") || alias.includes("-图片-") !== (row.type === "image")) throw new Error("模型类型或计价单位已变更");
+      if (!alias.startsWith(unit + "-") || alias.includes("-图片-")) throw new Error("模型类型或计价单位已变更");
       return alias;
     }
     const base = unit + "-" + syncFamily(row);
@@ -386,10 +384,10 @@ function syncTable(headers, rows) {
   return [line(headers), line(headers.map(() => "---")), ...rows.map(line)].join("\n");
 }
 
-function syncMode(mode, type) {
+function syncMode(mode) {
   const id = modeID(mode);
   const labels = new Map([
-    ["text", type === "image" ? "文生图" : "文生视频"], ["reference", type === "image" ? "参考图生成" : "参考素材生成"],
+    ["text", "文生视频"], ["reference", "参考素材生成"],
     ["references", "多素材参考"], ["first_frame", "首帧生成"], ["first_last_frame", "首尾帧生成"],
     ["image", "图生视频"], ["edit", "编辑"], ["extend", "续写"],
   ]);
@@ -431,22 +429,6 @@ function syncYuan(credits) {
   const digits = String(amount * fen).padStart(scale + 1, "0");
   const decimals = digits.slice(-scale).replace(/0+$/, "").padEnd(2, "0");
   return digits.slice(0, -scale) + "." + decimals;
-}
-
-function syncImagePrices(row, lines) {
-  if ((row.price_kind != null && !["per_request", "resolution_per_request"].includes(row.price_kind)) ||
-      (row.price_rules != null && (!plainObject(row.price_rules) || Object.keys(row.price_rules).length))) throw new Error("图片计价方式不明确");
-  const prices = row.resolution_prices ?? {};
-  if (!plainObject(prices)) throw new Error("图片分档报价无效");
-  const tiers = Object.keys(prices).sort();
-  if (tiers.length) {
-    if (tiers.some((res) => !res.trim()) || row.resolutions?.some((res) => !tiers.includes(res))) throw new Error("图片分辨率报价缺失");
-    lines.push(syncTable(["分辨率", "价格（元/次）"], tiers.map((res) => [syncCell(res), syncYuan(prices[res])])));
-  } else {
-    if (row.price_kind === "resolution_per_request") throw new Error("图片分档报价缺失");
-    lines.push(syncYuan(row.credit_price) + " 元/次");
-  }
-  return "次";
 }
 
 function syncDurations(values) {
@@ -508,7 +490,7 @@ function syncVideoPrices(row, lines) {
         const duration = syncDurations(values);
         const key = JSON.stringify([res, duration, price]);
         if (!totalsBySpec.has(key)) totalsBySpec.set(key, { modes: [], spec: [syncCell(res), duration, price] });
-        totalsBySpec.get(key).modes.push(syncMode(mode, row.type));
+        totalsBySpec.get(key).modes.push(syncMode(mode));
       }
     }
   }
@@ -565,10 +547,10 @@ function syncItem(entry, response, allocate) {
     modes.add(id);
     const params = syncParameters(mode).join("；");
     if (!options.has(params)) options.set(params, []);
-    options.get(params).push(syncMode(mode, row.type));
+    options.get(params).push(syncMode(mode));
   }
   const lines = ["**本站价格**"];
-  const unit = row.type === "image" ? syncImagePrices(row, lines) : syncVideoPrices(row, lines);
+  const unit = syncVideoPrices(row, lines);
   const params = syncParameters(row);
   if (options.size === 1) {
     const [extra, names] = [...options][0];
@@ -587,9 +569,8 @@ function syncItem(entry, response, allocate) {
 
 // Full catalog rows carry the same pricing and capabilities as the detail
 // endpoint. Fetch only summaries to avoid exhausting the vendor rate limit.
-function needsDetail({ row, type }) {
+function needsDetail({ row }) {
   if (!row.name || !row.type || !Array.isArray(row.modes) || !row.modes.length) return true;
-  if (type === "image") return row.credit_price == null && !row.resolution_prices;
   return !row.price_kind || !row.price_rules || row.modes.some((mode) => !mode?.prices);
 }
 

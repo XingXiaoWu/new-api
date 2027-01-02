@@ -20,7 +20,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Row } from '@tanstack/react-table'
 import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { api } from '@/lib/api'
@@ -57,6 +57,18 @@ const success = { data: { success: true, data: preview } }
 const sync = { name: 'Sync Upstream Models' }
 const apply = { name: 'Apply Sync' }
 const retry = { name: 'Preview again' }
+
+const scheduleResponse = (enabled: boolean, interval_minutes: number) => ({
+  data: { success: true, data: { enabled, interval_minutes } },
+})
+
+beforeEach(() => {
+  vi.spyOn(api, 'get').mockImplementation(async (url) =>
+    url.endsWith('/model_sync/schedule')
+      ? scheduleResponse(false, 60)
+      : { data: { success: true, data: [] } }
+  )
+})
 
 afterEach(() => {
   cleanup()
@@ -238,5 +250,56 @@ test('network failure and rejected apply require re-preview, never auto-retry', 
     '/api/channel/3/model_sync/apply',
     { version: 'v2' },
     expect.anything()
+  )
+})
+
+test('saves a per-channel schedule without applying the preview', async () => {
+  const post = vi.spyOn(api, 'post').mockResolvedValue(success)
+  const put = vi.spyOn(api, 'put').mockResolvedValue(scheduleResponse(true, 15))
+  const user = renderDialog()
+  const toggle = await screen.findByRole('switch', {
+    name: 'Auto Sync Upstream Models',
+  })
+  expect(toggle).not.toBeChecked()
+  await user.click(toggle)
+  const minutes = screen.getByRole('spinbutton', {
+    name: 'Sync interval (minutes)',
+  })
+  const save = screen.getByRole('button', { name: 'Save Settings' })
+  expect(minutes).toHaveValue(60)
+  for (const bad of ['0', '1.5', '525601']) {
+    await user.clear(minutes)
+    await user.type(minutes, bad)
+    expect(save).toBeDisabled()
+  }
+  await user.clear(minutes)
+  await user.type(minutes, '15')
+  await user.click(save)
+  await waitFor(() =>
+    expect(put).toHaveBeenCalledExactlyOnceWith(
+      '/api/channel/3/model_sync/schedule',
+      { enabled: true, interval_minutes: 15 },
+      expect.anything()
+    )
+  )
+  expect(post).toHaveBeenCalledTimes(1)
+  expect(save).toBeDisabled()
+  expect(minutes).toHaveValue(15)
+})
+
+test('can turn off a schedule even when preview fails', async () => {
+  vi.mocked(api.get).mockResolvedValueOnce(scheduleResponse(true, 7))
+  vi.spyOn(api, 'post').mockRejectedValue(new Error('Offline'))
+  const put = vi.spyOn(api, 'put').mockResolvedValue(scheduleResponse(false, 7))
+  const user = renderDialog()
+  expect(await screen.findByText('Offline')).toBeVisible()
+  await user.click(await screen.findByRole('switch'))
+  await user.click(screen.getByRole('button', { name: 'Save Settings' }))
+  await waitFor(() =>
+    expect(put).toHaveBeenCalledWith(
+      '/api/channel/3/model_sync/schedule',
+      { enabled: false, interval_minutes: 7 },
+      expect.anything()
+    )
   )
 })

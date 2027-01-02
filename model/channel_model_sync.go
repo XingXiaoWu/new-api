@@ -141,10 +141,21 @@ func (p *ChannelModelSync) current() bool {
 // Reconcile rechecks the exact inputs used before the network reads. An empty
 // version is strictly read-only; apply recompiles rather than accepting a draft.
 func (p *ChannelModelSync) Reconcile(ctx context.Context, version string) (*ModelSyncPreview, error) {
+	return p.reconcile(ctx, version, nil)
+}
+
+// ApplyScheduled uses the collected catalog once. The same transaction checks
+// the channel snapshot, plugin generation, conflicts and the claimed schedule.
+func (p *ChannelModelSync) ApplyScheduled(ctx context.Context, schedule ChannelModelSyncSchedule) error {
+	_, err := p.reconcile(ctx, "", &schedule)
+	return err
+}
+
+func (p *ChannelModelSync) reconcile(ctx context.Context, version string, schedule *ChannelModelSyncSchedule) (*ModelSyncPreview, error) {
 	slices.SortFunc(p.Items, func(a, b ModelSyncItem) int { return strings.Compare(a.UpstreamID, b.UpstreamID) })
 	expected, err := p.version(p.channel, p.bindings)
-	apply := version != ""
-	if err != nil || len(p.Items) == 0 || !p.current() || apply && version != expected {
+	apply := version != "" || schedule != nil
+	if err != nil || len(p.Items) == 0 || !p.current() || version != "" && version != expected {
 		return nil, ErrMetadataSyncConflict
 	}
 	preview := &ModelSyncPreview{Version: expected, Items: p.Items, Conflicts: []string{}}
@@ -170,6 +181,15 @@ func (p *ChannelModelSync) Reconcile(ctx context.Context, version string) (*Mode
 		var ch Channel
 		if err := read().First(&ch, p.channel.Id).Error; err != nil {
 			return err
+		}
+		if schedule != nil {
+			var current ChannelModelSyncSchedule
+			if err := read().First(&current, ch.Id).Error; err != nil {
+				return err
+			}
+			if current != *schedule || !current.Enabled || !current.matches(&ch, p.plugin.Meta.Key) || ch.Status != common.ChannelStatusEnabled {
+				return ErrMetadataSyncConflict
+			}
 		}
 		var bindings []ChannelModelBinding
 		if err := read().Order("alias").Find(&bindings).Error; err != nil {
